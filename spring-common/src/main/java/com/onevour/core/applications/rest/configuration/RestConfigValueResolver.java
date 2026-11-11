@@ -12,7 +12,8 @@ import java.util.Objects;
  * {@code RestExecutorMethodHandler} saat method dipanggil dan oleh
  * {@link RestRepositoryConfigValidator} saat startup, supaya aturannya satu:
  * <ul>
- *   <li>{@code ${nama.properti}}: dari {@link Environment} (mendukung default {@code ${x:default}});</li>
+ *   <li>{@code ${nama.properti}}: dari {@link Environment} (mendukung default {@code ${x:default}}); kunci yang
+ *       tidak ada selalu error, juga dicek {@link RestRepositoryFactoryBean} saat bean dibuat;</li>
  *   <li>{@code D{KUNCI}} / {@code d{KUNCI}}: dari bean {@link RestConfigBaseKey};</li>
  *   <li>diawali {@code http}: dipakai apa adanya;</li>
  *   <li>teks lain pada {@code key}: dianggap kunci database; pada {@code url}: dipakai apa adanya.</li>
@@ -48,12 +49,8 @@ public class RestConfigValueResolver {
         if (valueTrim.isEmpty()) {
             return valueTrim;
         }
-        if (valueTrim.contains("${")) {
-            try {
-                return beanFactory.getBean(Environment.class).resolveRequiredPlaceholders(valueTrim).trim();
-            } catch (IllegalArgumentException e) {
-                throw new RestConfigNotFoundException("property " + valueTrim + " not found in Environment (application.properties/yml atau environment variable)", e);
-            }
+        if (hasPlaceholder(valueTrim)) {
+            return resolveRequired(beanFactory.getBean(Environment.class), valueTrim);
         }
         if ((valueTrim.startsWith("D{") || valueTrim.startsWith("d{")) && valueTrim.endsWith("}")) {
             String key = valueTrim.substring(2, valueTrim.length() - 1).trim();
@@ -66,6 +63,36 @@ public class RestConfigValueResolver {
             return fromDatabase(valueTrim, valueTrim);
         }
         return valueTrim;
+    }
+
+    /** nilai yang memakai placeholder (dollar + kurung kurawal): wajib di-resolve dari Environment; tanpa placeholder dipakai apa adanya */
+    public static boolean hasPlaceholder(String value) {
+        return Objects.nonNull(value) && value.contains("${");
+    }
+
+    /**
+     * {@code ${...}} lewat {@link Environment#resolveRequiredPlaceholders(String)}: kunci yang tidak ada (dan tanpa
+     * default {@code ${kunci:default}}) dilempar sebagai {@link RestConfigNotFoundException} yang menyebut kuncinya.
+     */
+    public static String resolveRequired(Environment environment, String value) {
+        String valueTrim = value.trim();
+        try {
+            return environment.resolveRequiredPlaceholders(valueTrim).trim();
+        } catch (IllegalArgumentException e) {
+            String key = missingKey(e);
+            String name = Objects.isNull(key) ? valueTrim : "'" + key + "'";
+            String hint = Objects.isNull(key) ? "" : ", or use ${" + key + ":default} when it is optional";
+            throw new RestConfigNotFoundException("property " + name + " not found in Environment (value '" + valueTrim
+                    + "'): add it to application.properties/yml or an environment variable" + hint, e);
+        }
+    }
+
+    /** Spring: {@code Could not resolve placeholder 'kunci' in value "..."} */
+    static String missingKey(IllegalArgumentException e) {
+        String message = e.getMessage();
+        if (Objects.isNull(message)) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("placeholder '([^']*)'").matcher(message);
+        return m.find() ? m.group(1) : null;
     }
 
     private String fromDatabase(String key, String placeholder) {

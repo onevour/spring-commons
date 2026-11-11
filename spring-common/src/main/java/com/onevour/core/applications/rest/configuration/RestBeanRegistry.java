@@ -27,9 +27,12 @@ import java.util.Set;
  *   <li>yang didaftarkan adalah {@link BeanDefinition} berisi {@link RestRepositoryFactoryBean}
  *       dengan nama interface, sehingga class baru dimuat saat bean dibuat lewat classloader context.</li>
  * </ol>
+ * {@code proxyBeanMethods = false}: class ini sendiri sebuah {@link BeanDefinitionRegistryPostProcessor} yang dibuat
+ * sangat awal, jadi tidak boleh (dan tidak perlu, tidak ada method {@code @Bean}) di-enhance CGLIB; dengan mode
+ * "full" Spring mencatat "Cannot enhance @Configuration bean definition ... created too early".
  */
 @Slf4j
-@Configuration
+@Configuration(proxyBeanMethods = false)
 public class RestBeanRegistry extends BasicRestBuilder implements BeanDefinitionRegistryPostProcessor {
 
     @Override

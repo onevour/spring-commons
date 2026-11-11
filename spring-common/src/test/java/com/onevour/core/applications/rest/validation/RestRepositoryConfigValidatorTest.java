@@ -28,10 +28,18 @@ class RestRepositoryConfigValidatorTest {
                 .properties(properties);
     }
 
+    /** ${...} yang kuncinya tidak ada gagal saat bean RestRepository dibuat (RestRepositoryFactoryBean), terbungkus BeanCreationException */
+    static RestConfigValidationException rootValidation(Throwable thrown) {
+        for (Throwable t = thrown; t != null; t = t.getCause()) {
+            if (t instanceof RestConfigValidationException) return (RestConfigValidationException) t;
+        }
+        throw new AssertionError("no RestConfigValidationException in " + thrown, thrown);
+    }
+
     @Test
     void startupFailsWhenPropertyMissing_andReportsAllProblemsAtOnce() {
-        RestConfigValidationException ex = assertThrows(RestConfigValidationException.class,
-                () -> app(MissingPropApp.class, "test.present.url=http://localhost:1").run());
+        RestConfigValidationException ex = rootValidation(assertThrows(Exception.class,
+                () -> app(MissingPropApp.class, "test.present.url=http://localhost:1").run()));
 
         assertEquals(2, ex.getProblems().size(), ex.getMessage());
         String message = ex.getMessage();
@@ -78,13 +86,23 @@ class RestRepositoryConfigValidatorTest {
 
     @Test
     void validationCanBeDisabledByProperty() {
-        try (ConfigurableApplicationContext ctx = app(MissingPropApp.class,
-                "test.present.url=http://localhost:1",
+        // validasi lengkap (kunci database, bentuk url) bisa dimatikan
+        try (ConfigurableApplicationContext ctx = app(MissingDbApp.class,
                 "spring-common.rest.validate-on-startup=false").run()) {
             assertFalse(ctx.containsBean(RestRepositoryConfigValidator.class.getName()));
             assertEquals(0, ctx.getBeanNamesForType(RestRepositoryConfigValidator.class).length);
-            assertTrue(ctx.containsBean("missingPropRestRepository"));
+            assertTrue(ctx.containsBean("missingDbRestRepository"));
         }
+    }
+
+    @Test
+    void missingPropertyStillFailsWhenValidationIsDisabled() {
+        // ${...} tanpa kunci selalu error, tidak ikut validate-on-startup
+        RestConfigValidationException ex = rootValidation(assertThrows(Exception.class, () -> app(MissingPropApp.class,
+                "test.present.url=http://localhost:1",
+                "spring-common.rest.validate-on-startup=false").run()));
+        assertEquals(2, ex.getProblems().size(), ex.getMessage());
+        assertTrue(ex.getMessage().contains("'test.missing.base'"), ex.getMessage());
     }
 
     @Test

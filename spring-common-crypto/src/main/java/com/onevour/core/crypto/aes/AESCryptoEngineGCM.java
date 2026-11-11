@@ -49,6 +49,26 @@ class AESCryptoEngineGCM implements AESCryptoEngine {
     }
 
     @Override
+    public byte[] encrypt(byte[] plain) throws Exception {
+        return encrypt(plain, null);
+    }
+
+    @Override
+    public byte[] encrypt(byte[] plain, byte[] aad) throws Exception {
+        byte[] nonce = new byte[GCM_NONCE_LENGTH];
+        random.nextBytes(nonce);
+        GCMParameterSpec gcmSpec = new GCMParameterSpec(GCM_TAG_LENGTH * 8, nonce);
+        Cipher cipher = Cipher.getInstance(transformation);
+        cipher.init(Cipher.ENCRYPT_MODE, keyAdapter.decryptKey(), gcmSpec);
+        if (aad != null) cipher.updateAAD(aad);
+        byte[] encryptedData = cipher.doFinal(plain);
+        byte[] result = new byte[nonce.length + encryptedData.length];
+        System.arraycopy(nonce, 0, result, 0, nonce.length);
+        System.arraycopy(encryptedData, 0, result, nonce.length, encryptedData.length);
+        return result;
+    }
+
+    @Override
     public String encryptToBase64(String plainText) throws Exception {
         return Base64.getEncoder().encodeToString(encrypt(plainText));
     }
@@ -61,18 +81,24 @@ class AESCryptoEngineGCM implements AESCryptoEngine {
 
     @Override
     public String decrypt(byte[] encryptedData) throws Exception {
-        byte[] nonce = new byte[GCM_NONCE_LENGTH];
-        System.arraycopy(encryptedData, 0, nonce, 0, nonce.length);
-        // exclude nonce
-        byte[] cipherText = new byte[encryptedData.length - GCM_NONCE_LENGTH];
-        System.arraycopy(encryptedData, GCM_NONCE_LENGTH, cipherText, 0, cipherText.length);
-        // Create the cipher instance and initialize it
-        GCMParameterSpec gcmSpec = new GCMParameterSpec(GCM_TAG_LENGTH * 8, nonce);
+        return new String(decrypt(encryptedData, null), StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public byte[] decryptBytes(byte[] sealed) throws Exception {
+        return decrypt(sealed, null);
+    }
+
+    @Override
+    public byte[] decrypt(byte[] sealed, byte[] aad) throws Exception {
+        if (sealed == null || sealed.length < GCM_NONCE_LENGTH + GCM_TAG_LENGTH) {
+            throw new IllegalArgumentException("data terenkripsi terlalu pendek");
+        }
+        GCMParameterSpec gcmSpec = new GCMParameterSpec(GCM_TAG_LENGTH * 8, sealed, 0, GCM_NONCE_LENGTH);
         Cipher cipher = Cipher.getInstance(transformation);
         cipher.init(Cipher.DECRYPT_MODE, keyAdapter.decryptKey(), gcmSpec);
-        // Perform decryption
-        byte[] decryptedData = cipher.doFinal(cipherText);
-        return new String(decryptedData, StandardCharsets.UTF_8);
+        if (aad != null) cipher.updateAAD(aad);
+        return cipher.doFinal(sealed, GCM_NONCE_LENGTH, sealed.length - GCM_NONCE_LENGTH);
     }
 
 }

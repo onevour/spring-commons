@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'com.onevour.core'
-version = '2.0.1'
+version = '2.0.5'
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -68,7 +68,10 @@ dependencyManagement {
 dependencies {
     api "org.slf4j:slf4j-api"
     api "commons-codec:commons-codec"
-    api "io.minio:minio"
+    // opsional sejak 2.0.5: hanya AESKeyMinioLoader/RSAKeyMinioLoader yang memakainya.
+    // Pemakai loader MinIO menambahkan io.minio:minio sendiri.
+    compileOnly "io.minio:minio"
+    testImplementation "io.minio:minio"
 
     compileOnly 'org.projectlombok:lombok'
     annotationProcessor 'org.projectlombok:lombok'

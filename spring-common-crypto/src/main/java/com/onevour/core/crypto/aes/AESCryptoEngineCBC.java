@@ -38,6 +38,20 @@ import java.util.Base64;
      }
 
      @Override
+     public byte[] encrypt(byte[] plain) throws Exception {
+         Cipher cipher = Cipher.getInstance(transformation);
+         cipher.init(Cipher.ENCRYPT_MODE, keyAdapter.decryptKey(), keyAdapter.getAlgorithmParameterSpec());
+         return cipher.doFinal(plain);
+     }
+
+     @Override
+     public byte[] decryptBytes(byte[] sealed) throws Exception {
+         Cipher cipher = Cipher.getInstance(transformation);
+         cipher.init(Cipher.DECRYPT_MODE, keyAdapter.decryptKey(), keyAdapter.getAlgorithmParameterSpec());
+         return cipher.doFinal(sealed);
+     }
+
+     @Override
     public String decrypt(String encryptedData) throws Exception {
         byte[] cipherText = Base64.getDecoder().decode(encryptedData);
         return decrypt(cipherText);
