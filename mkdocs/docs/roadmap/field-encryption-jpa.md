@@ -1,7 +1,8 @@
 # Catatan Pengembangan: Enkripsi per Field JPA dengan Anotasi
 
-> Status: **rancangan** (belum diimplementasikan). Dokumen ini adalah catatan pengembangan untuk rilis
-> berikutnya setelah `spring-common-crypto` 2.0.5.
+> Status: **diimplementasikan di 2.0.5** sebagai modul `spring-common-jpa-crypto` dengan anotasi
+> `@FieldEncrypt` (bukan `@Encrypted`/`@BlindIndex` seperti rancangan di bawah). Panduan pemakaian ada di
+> [Crypto](../005_CRYPTO.MD#enkripsi-kolom-jpa-fieldencrypt). Dokumen ini disimpan sebagai catatan rancangan.
 
 ## 1. Tujuan
 
