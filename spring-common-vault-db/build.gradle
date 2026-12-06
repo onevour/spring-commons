@@ -1,0 +1,74 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'io.spring.dependency-management'
+}
+
+group = 'com.onevour.core'
+version = '2.0.6'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+}
+
+repositories {
+    mavenCentral()
+}
+
+publishing {
+    repositories {
+        maven {
+            name = "GitHubPackages"
+            url = uri("https://maven.pkg.github.com/onevour/spring-commons")
+            credentials {
+                username = project.findProperty("user") ?: System.getenv("USERNAME")
+                password = project.findProperty("token") ?: System.getenv("TOKEN")
+            }
+        }
+    }
+    publications {
+        gpr(MavenPublication) {
+            from(components.java)
+            versionMapping {
+                usage("java-api") {
+                    fromResolutionResult()
+                }
+                usage("java-runtime") {
+                    fromResolutionResult()
+                }
+            }
+        }
+    }
+}
+
+// BOM hanya untuk me-resolve versi saat build library ini, tidak ikut terbit di POM
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.boot:spring-boot-dependencies:${versions.springBoot}"
+    }
+    dependencies {
+        // sama dengan Spring Cloud 2021.0.9 (spring-cloud-vault 3.1.x) yang dipakai semua service
+        dependency "org.springframework.vault:spring-vault-core:2.3.4"
+    }
+    generatedPomCustomization {
+        enabled = false
+    }
+}
+
+dependencies {
+    api "org.slf4j:slf4j-api"
+    // disediakan service (Spring Boot 2.7 + spring-cloud-starter-vault-config + HikariCP)
+    compileOnly "org.springframework.vault:spring-vault-core"
+    compileOnly "org.springframework.boot:spring-boot-autoconfigure"
+    compileOnly "com.zaxxer:HikariCP"
+
+    testImplementation "org.springframework.vault:spring-vault-core"
+    testImplementation "com.zaxxer:HikariCP"
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation platform('org.junit:junit-bom:5.9.1')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
