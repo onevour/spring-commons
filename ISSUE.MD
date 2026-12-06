@@ -1,0 +1,1 @@
+Cannot enhance @Configuration bean definition 'com.onevour.core.applications.rest.configuration.RestBeanRegistry' since its singleton instance has been created too early. The typical cause is a non-static @Bean method with a BeanDefinitionRegistryPostProcessor return type: Consider declaring such methods as 'static'.
