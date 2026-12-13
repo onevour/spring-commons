@@ -63,3 +63,23 @@ menambah `database/static-creds/<role>` ke policy. Production: `ROTATION=720h` (
 
 Rollback: `vault delete database/static-roles/<role>`, `vault write database/roles/<role> @<backup>/role-<role>.json`,
 `vault policy write <policy> <backup>/policy-<policy>.hcl`, lalu deploy versi lama.
+
+## Vault: node database baru untuk satu service
+
+Setiap node baru (database.key dari oniv-account, mis. `n2-shared`) butuh 2 user database dan 2 static role per service:
+`<service>-<node>` (runtime) dan `<service>-provisioner-<node>` (CREATE DATABASE). Tanpa itu provisioning / pindah DB ke
+node itu ditolak ("unknown role"). Database baru di node yang sudah disiapkan tidak butuh langkah apa pun (grant memakai
+pola nama / role pemilik). `scripts/vault-node-setup.sh` (di server, butuh docker + token Vault admin):
+
+```bash
+# MariaDB: pola database service
+DB_PATTERNS='sds\_mobile\_%,oniv\_salesman\_%' POLICY=sds-mobile-api-db ./vault-node-setup.sh plan sds-mobile-api n2-shared mariadb-sds-n2-shared
+DB_PATTERNS='sds\_mobile\_%,oniv\_salesman\_%' POLICY=sds-mobile-api-db ./vault-node-setup.sh --apply setup sds-mobile-api n2-shared mariadb-sds-n2-shared
+# PostgreSQL: role grup pemilik database tenant
+OWNER_ROLE=sds_absence POLICY=sds-absence-api ./vault-node-setup.sh --apply setup sds-absence-api n2-shared postgres-16-n2-shared
+./vault-node-setup.sh verify sds-mobile-api n2-shared mariadb-sds-n2-shared   # login dengan password dari Vault
+```
+
+`setup` aman diulang: user yang ada tidak diganti, grant dilengkapi, `allowed_roles` koneksi digabung (role lain seperti
+`cbro_*` tetap), static role ditulis dengan rotasi `ROTATION` (24h; prod 720h). Test fungsi script:
+`bash scripts/vault-node-setup.test.sh`.
