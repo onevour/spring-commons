@@ -35,7 +35,9 @@ public class TenantDataSource extends AbstractDataSource {
     private Connection open(String username, String password) throws SQLException {
         String tenantKey = TenantContext.current();
         if (tenantKey == null) {
-            return username == null ? main.getConnection() : main.getConnection(username, password);
+            String dbKey = TenantContext.currentDatabase();
+            DataSource target = dbKey == null ? main : routing.databaseDataSource(dbKey);
+            return username == null ? target.getConnection() : target.getConnection(username, password);
         }
         RoutedTenant tenant = routing.require(tenantKey);
         if (!tenant.isUsable()) {

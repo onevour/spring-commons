@@ -9,6 +9,8 @@ import lombok.extern.slf4j.Slf4j;
 import javax.sql.DataSource;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -115,6 +117,60 @@ public class TenantRouting {
             if (tenant.isUsable() && !tenant.isMoving()) keys.add(tenant.getTenantKey());
         }
         return keys;
+    }
+
+    /**
+     * Satu tenant wakil per database fisik (kunci = {@link DatabasePlacement#poolKey()}), untuk aplikasi yang menaruh
+     * banyak tenant di satu database dan menjalankan job / salin katalog per database. Wakil = tenant pertama yang boleh
+     * dipakai dan tidak sedang pindah; database yang semua tenantnya maintenance dilewati.
+     */
+    public Map<String, RoutedTenant> databases() {
+        Map<String, RoutedTenant> result = new LinkedHashMap<>();
+        for (RoutedTenant tenant : all()) {
+            if (tenant.isUsable() && !tenant.isMoving()) result.putIfAbsent(tenant.getPlacement().poolKey(), tenant);
+        }
+        return result;
+    }
+
+    /**
+     * Database tenant aplikasi ini menurut kunci registry (reg_database.db_key), urut kemunculan; database tanpa
+     * tenant yang punya database tidak ada di sini.
+     */
+    public Map<String, DatabasePlacement> databaseKeys() {
+        Map<String, DatabasePlacement> result = new LinkedHashMap<>();
+        for (RoutedTenant tenant : all()) {
+            String dbKey = databaseKey(tenant);
+            if (dbKey != null) result.putIfAbsent(dbKey, tenant.getPlacement());
+        }
+        return result;
+    }
+
+    /** kunci registry database tenant; null bila belum punya database */
+    public static String databaseKey(RoutedTenant tenant) {
+        if (tenant.getPlacement() == null || tenant.getTenant().getDatabase() == null) return null;
+        return tenant.getTenant().getDatabase().getDbKey();
+    }
+
+    /**
+     * Pool satu database menurut kunci registry, tanpa memilih tenant (pekerjaan per database).
+     *
+     * @throws TenantDatabaseException 404 bila tidak ada tenant di database itu
+     */
+    public DataSource databaseDataSource(String dbKey) {
+        DatabasePlacement placement = databaseKeys().get(dbKey);
+        if (placement == null) throw new TenantDatabaseException(404, "database " + dbKey + " tidak terdaftar untuk aplikasi ini");
+        return pools.get(placement);
+    }
+
+    /** semua tenant di database fisik yang sama dengan [tenant], termasuk dirinya */
+    public List<RoutedTenant> sameDatabase(RoutedTenant tenant) {
+        List<RoutedTenant> result = new ArrayList<>();
+        if (tenant.getPlacement() == null) return result;
+        String poolKey = tenant.getPlacement().poolKey();
+        for (RoutedTenant other : all()) {
+            if (poolKey.equals(other.getPlacement().poolKey())) result.add(other);
+        }
+        return result;
     }
 
     public Optional<RoutedTenant> findByOnivTenantId(String onivTenantId) {

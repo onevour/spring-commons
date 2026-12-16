@@ -16,6 +16,7 @@ import javax.sql.DataSource;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -68,6 +69,7 @@ class TenantRoutingTest {
             node.setPort(3306);
             node.setTier("SHARED");
             RegistryDatabase db = new RegistryDatabase();
+            db.setDbKey(database);
             db.setDatabaseName(database);
             db.setNode(node);
             tenant.setDatabase(db);
@@ -162,6 +164,43 @@ class TenantRoutingTest {
 
         // Act + Assert
         assertThat(routing.usableKeys()).containsExactly("4-A", "4-R");
+    }
+
+    @Test
+    void shouldPickOneTenantPerDatabaseSkippingMovingTenants() {
+        // Arrange
+        RegistryTenant moving = tenant("4-M", "ACTIVE", "n1", "shared");
+        RegistryMove move = new RegistryMove();
+        move.setStatus(RegistryMove.MOVING);
+        moving.setMove(move);
+        when(cache.all()).thenReturn(Arrays.asList(moving, tenant("4-A", "ACTIVE", "n1", "shared"),
+                tenant("4-B", "ACTIVE", "n1", "shared"), tenant("4-D", "ACTIVE", "n2", "ded"), tenant("4-S", "SUSPENDED", "n3", "off")));
+
+        // Act
+        Map<String, String> databases = new java.util.LinkedHashMap<>();
+        routing.databases().forEach((pool, tenant) -> databases.put(pool, tenant.getTenantKey()));
+        List<String> sameDatabase = new ArrayList<>();
+        routing.sameDatabase(routing.all().get(1)).forEach(t -> sameDatabase.add(t.getTenantKey()));
+
+        // Assert
+        assertThat(databases).containsExactly(Map.entry("n1/shared", "4-A"), Map.entry("n2/ded", "4-D"));
+        assertThat(sameDatabase).containsExactly("4-M", "4-A", "4-B");
+    }
+
+    @Test
+    void shouldOpenDatabaseByRegistryKeyWhenAppWorksPerDatabase() {
+        // Arrange
+        when(cache.all()).thenReturn(Arrays.asList(tenant("4-A", "ACTIVE", "n1", "shared"), tenant("4-B", "SUSPENDED", "n1", "shared"),
+                tenant("4-D", "ACTIVE", "n2", "ded"), tenant("4-N", "ACTIVE", null, null)));
+
+        // Act
+        DataSource shared = routing.databaseDataSource("shared");
+
+        // Assert
+        assertThat(routing.databaseKeys().keySet()).containsExactly("shared", "ded");
+        assertThat(shared).isNotNull();
+        assertThat(opened).containsExactly("n1/shared");
+        assertThat(catchThrowableOfType(() -> routing.databaseDataSource("nope"), TenantDatabaseException.class).getStatus()).isEqualTo(404);
     }
 
     @Test

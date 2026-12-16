@@ -97,4 +97,26 @@ class TenantDataSourceTest {
         assertThat(refused.getStatus()).isEqualTo(503);
         verify(tenantDb, never()).getConnection();
     }
+
+    @Test
+    void shouldUseChosenDatabaseWhenAppWorksPerDatabase() throws SQLException {
+        // Arrange
+        Connection connection = mock(Connection.class);
+        when(routing.databaseDataSource("shared2")).thenReturn(tenantDb);
+        when(tenantDb.getConnection()).thenReturn(connection);
+
+        // Act
+        Connection result = TenantContext.callInDatabase("shared2", () -> {
+            try {
+                return dataSource.getConnection();
+            } catch (SQLException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+
+        // Assert
+        assertThat(result).isSameAs(connection);
+        assertThat(TenantContext.currentDatabase()).isNull();
+        verify(main, never()).getConnection();
+    }
 }
