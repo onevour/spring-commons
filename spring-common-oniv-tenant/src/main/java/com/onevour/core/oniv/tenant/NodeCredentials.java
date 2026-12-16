@@ -11,13 +11,14 @@ import java.util.Objects;
  * User database per node. Dev / prod: role static Vault dengan pola baku. Laptop: satu user lokal untuk semua node.
  * <ul>
  * <li>runtime: &lt;role&gt; di node utama, &lt;role&gt;-&lt;node&gt; di node lain (satu per aplikasi per node)</li>
- * <li>provisioner: db-provisioner di node utama, db-provisioner-&lt;node&gt; di node lain (satu per node, dipakai
- * bersama semua aplikasi di node itu)</li>
+ * <li>provisioner: &lt;role&gt;-provisioner di node utama, &lt;role&gt;-provisioner-&lt;node&gt; di node lain. Satu per
+ * aplikasi per node, karena kunci node (n1-shared, ...) berlaku per produk: n1-shared CSA dan n1-shared Salesman adalah
+ * server berbeda.</li>
  * </ul>
  */
 public interface NodeCredentials {
 
-    String PROVISIONER = "db-provisioner";
+    String PROVISIONER = "provisioner";
 
     /** user runtime aplikasi di node: pool, Flyway, pindah data */
     DbCredential runtime(String nodeKey, boolean main);
@@ -42,8 +43,9 @@ public interface NodeCredentials {
     }
 
     /** nama role Vault provisioner node */
-    static String provisionerRole(String nodeKey, boolean main) {
-        return main ? PROVISIONER : PROVISIONER + "-" + DatabasePlacement.normalizeKey(nodeKey);
+    static String provisionerRole(String base, String nodeKey, boolean main) {
+        String provisioner = base + "-" + PROVISIONER;
+        return main ? provisioner : provisioner + "-" + DatabasePlacement.normalizeKey(nodeKey);
     }
 
     /** dev / prod */
@@ -58,7 +60,7 @@ public interface NodeCredentials {
 
             @Override
             public DbCredential provisioner(String nodeKey, boolean main) {
-                return vault.credential(provisionerRole(nodeKey, main));
+                return vault.credential(provisionerRole(role.trim(), nodeKey, main));
             }
 
             @Override

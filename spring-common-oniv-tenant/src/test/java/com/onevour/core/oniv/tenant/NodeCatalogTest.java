@@ -38,7 +38,7 @@ class NodeCatalogTest {
         DbCredential runtime = new DbCredential("u", "p", Duration.ofHours(1));
         DbCredential provisioner = new DbCredential("prov", "p", Duration.ofHours(1));
         when(vault.credential("csa-express-api-n1-shared")).thenReturn(runtime);
-        when(vault.credential("db-provisioner-n1-shared")).thenReturn(provisioner);
+        when(vault.credential("csa-express-api-provisioner-n1-shared")).thenReturn(provisioner);
         catalog.learn(registryNode("n1-shared", "mariadb", "mariadb-csa-n1-shared", 3306, "SHARED"));
 
         // Act + Assert

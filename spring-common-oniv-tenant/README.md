@@ -42,7 +42,8 @@ berdiri sendiri dan tidak punya database tenant.
    Aplikasi hanya membaca, tanpa tabel peta lokal.
 3. **Path provisioning sama di semua aplikasi**, yaitu `/api/internal/provisioning/tenants/...` dengan header
    `X-Provisioning-Key`.
-4. **Satu role provisioner per node**, yaitu `db-provisioner[-<node>]`, dipakai bersama semua aplikasi di node itu.
+4. **Role provisioner per aplikasi per node**, yaitu `<role>-provisioner[-<node>]`. Kunci node berlaku per produk
+   (`n1-shared` CSA dan `n1-shared` Salesman adalah server berbeda), jadi provisioner tidak dibagi antar aplikasi.
 5. **Pindah DB = maintenance.** Selama data tenant dipindah, tidak ada yang boleh membaca atau menulis data tenant itu.
 6. **Versi library sama** di semua aplikasi.
 
@@ -322,7 +323,7 @@ Cara `TenantRows` menyalin, sama di semua aplikasi:
    seperti semula.
 
 Pindah ke server lain berjalan dengan cara yang sama, karena library membuka pool ke kedua node. Syaratnya: node tujuan
-terdaftar di `reg_node`, engine sama (beda engine = 422), role Vault `<role>-<node>` dan `db-provisioner-<node>` ada,
+terdaftar di `reg_node`, engine sama (beda engine = 422), role Vault `<role>-<node>` dan `<role>-provisioner-<node>` ada,
 dan server aplikasi bisa menjangkau node itu. Id baris tidak diubah (kecuali tabel `newIds`), jadi key unik yang sudah
 dipakai tenant lain di tujuan menggagalkan pindah dengan pesan jelas.
 
@@ -350,11 +351,10 @@ site adalah yang paling ketat dari status company dan status site itu.
 
 | Node | Runtime (pool, Flyway, pindah data) | Provisioner (CREATE DATABASE) |
 | --- | --- | --- |
-| node database utama | `<app.database.vault.role>` | `db-provisioner` |
-| node lain | `<app.database.vault.role>-<node>` | `db-provisioner-<node>` |
+| node database utama | `<app.database.vault.role>` | `<app.database.vault.role>-provisioner` |
+| node lain | `<app.database.vault.role>-<node>` | `<app.database.vault.role>-provisioner-<node>` |
 
-Role runtime dibuat satu per aplikasi per node. Role provisioner dibuat satu per node dan dipakai bersama semua
-aplikasi di node itu. Database baru dibuat dengan pemilik user runtime node itu. Password static role dirotasi Vault,
+Role runtime dan role provisioner dibuat satu per aplikasi per node. Database baru dibuat dengan pemilik user runtime node itu. Password static role dirotasi Vault,
 dan pool memakai password baru tanpa restart (`spring-common-vault-db`).
 
 Di profil `local` satu user `app.database.local` dipakai untuk semua node, sekaligus sebagai provisioner.
@@ -383,7 +383,7 @@ supaya klien hanya melihat satu bentuk error.
 2. `application.yaml`: hanya `app.database.engine` dan `app.database.vault.role`; `app.database.local` hanya di profil
    `local`.
 3. Registry: database utama aplikasi ditandai `is_main`, dan semua tenant lama sudah ada di `reg_tenant`.
-4. Vault: role runtime `<role>[-<node>]`, role `db-provisioner[-<node>]`, dan `app.provisioning.key` di KV.
+4. Vault: role runtime `<role>[-<node>]`, role `<role>-provisioner[-<node>]`, dan `app.provisioning.key` di KV.
 5. Implementasikan `TenantSchema`, `TenantSeeder`, dan `TenantDataMover` (cukup daftar tabel), lengkap dengan unit test.
 6. Filter request: isi `TenantContext`, tolak `SUSPENDED`, `READ_ONLY` (tulis), dan sedang pindah (semua method).
 7. Job dan listener: lewati tenant yang sedang pindah.

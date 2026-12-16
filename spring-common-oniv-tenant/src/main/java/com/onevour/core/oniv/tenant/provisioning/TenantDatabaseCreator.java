@@ -17,7 +17,7 @@ import java.sql.Statement;
 import java.util.Properties;
 
 /**
- * Membuat database fisik tenant di node dengan user provisioner node (db-provisioner[-node]). Sudah ada = tidak
+ * Membuat database fisik tenant di node dengan user provisioner node (&lt;role&gt;-provisioner[-node]). Sudah ada = tidak
  * dibuat ulang, sehingga aman diulang.
  */
 @Slf4j
