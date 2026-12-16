@@ -1,0 +1,4 @@
+org.springframework.boot.autoconfigure.EnableAutoConfiguration=\
+com.onevour.core.oniv.tenant.OnivTenantAutoConfiguration
+org.springframework.boot.env.EnvironmentPostProcessor=\
+com.onevour.core.oniv.tenant.provisioning.ProvisioningPath

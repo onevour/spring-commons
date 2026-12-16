@@ -1,0 +1,202 @@
+package com.onevour.core.oniv.tenant.provisioning;
+
+import com.onevour.core.oniv.tenant.RoutedTenant;
+import com.onevour.core.oniv.tenant.TenantDatabaseException;
+import com.onevour.core.oniv.tenant.move.TenantMoveService;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionModulesRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionMoveRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSuspendRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.TenantStatusResult;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Provisioning API baku semua aplikasi integrasi oniv: URL /api/internal/provisioning/tenants/... (lihat
+ * {@link ProvisioningPath}). Didaftarkan auto-configuration; aplikasi tidak menulis controller provisioning sendiri. Endpoint fitur yang
+ * tidak dipakai aplikasi menjawab 501.
+ */
+@Slf4j
+@RestController
+@RequestMapping(path = "${" + ProvisioningPath.PROPERTY + ":" + ProvisioningPath.URL + "}")
+public class ProvisioningController {
+
+    private final ProvisioningKeyGuard guard;
+    private final TenantProvisioningService service;
+    private final TenantMoveService moves;
+
+    public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves) {
+        this.guard = guard;
+        this.service = service;
+        this.moves = moves;
+    }
+
+    @PostMapping("/tenants")
+    public ProvisionTenantResult create(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                        @RequestBody ProvisionTenantRequest request) {
+        guard.check(key);
+        return service.create(request);
+    }
+
+    @GetMapping("/tenants/{id}")
+    public TenantStatusResult status(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                     @PathVariable("id") String id) {
+        guard.check(key);
+        RoutedTenant tenant = service.require(id);
+        return moves.status(tenant.getTenantKey()).orElseGet(() -> service.status(id));
+    }
+
+    @PutMapping("/tenants/{id}/modules")
+    public ResponseEntity<Void> modules(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                        @PathVariable("id") String id, @RequestBody ProvisionModulesRequest request) {
+        guard.check(key);
+        service.modules(id, request.getModules());
+        return ResponseEntity.noContent().build();
+    }
+
+    @PutMapping("/tenants/{id}/limits")
+    public ResponseEntity<Void> limits(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                       @PathVariable("id") String id, @RequestBody Map<String, Object> limits) {
+        guard.check(key);
+        service.limits(id, limits);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PutMapping("/tenants/{id}/codes")
+    public ProvisionCodesResult codes(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                      @PathVariable("id") String id, @RequestBody ProvisionCodesRequest request) {
+        guard.check(key);
+        ProvisionCodesResult result = new ProvisionCodesResult();
+        result.setSiteId(service.codes(id, request));
+        return result;
+    }
+
+    @PostMapping("/tenants/{id}/suspend")
+    public ResponseEntity<Void> suspend(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                        @PathVariable("id") String id,
+                                        @RequestBody(required = false) ProvisionSuspendRequest request) {
+        guard.check(key);
+        service.suspend(id, request);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/tenants/{id}/resume")
+    public ResponseEntity<Void> resume(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                       @PathVariable("id") String id) {
+        guard.check(key);
+        service.resume(id);
+        return ResponseEntity.noContent().build();
+    }
+
+    /** dijawab 202 segera; hasil dibaca lewat GET /tenants/{id} */
+    @PostMapping("/tenants/{id}/move")
+    public ResponseEntity<Void> move(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                     @PathVariable("id") String id, @RequestBody ProvisionMoveRequest request) {
+        guard.check(key);
+        moves.move(service.require(id), request.getDatabase());
+        return ResponseEntity.accepted().build();
+    }
+
+    @PostMapping("/tenants/{id}/placement/evict")
+    public ResponseEntity<Void> evict(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                      @PathVariable("id") String id) {
+        guard.check(key);
+        service.evict(id);
+        return ResponseEntity.noContent().build();
+    }
+
+    /** hapus database tenant setelah masa tunggu 90 hari: belum seragam, menunggu keputusan bersama */
+    @PostMapping("/tenants/{id}/purge")
+    public ResponseEntity<Void> purge(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                      @PathVariable("id") String id) {
+        guard.check(key);
+        throw new NotSupportedException("purge");
+    }
+
+    @PostMapping("/tenants/{id}/sites")
+    public ProvisionSiteResult addSite(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                       @PathVariable("id") String id, @RequestBody ProvisionSiteRequest request) {
+        guard.check(key);
+        return service.addSite(id, request);
+    }
+
+    @PutMapping("/tenants/{id}/sites/{siteId}")
+    public ResponseEntity<Void> updateSite(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                           @PathVariable("id") String id, @PathVariable("siteId") String siteId,
+                                           @RequestBody ProvisionSiteRequest request) {
+        guard.check(key);
+        service.updateSite(id, siteId, request);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/tenants/{id}/sites/{siteId}/suspend")
+    public ResponseEntity<Void> suspendSite(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                            @PathVariable("id") String id, @PathVariable("siteId") String siteId,
+                                            @RequestBody(required = false) ProvisionSuspendRequest request) {
+        guard.check(key);
+        String mode = request == null || request.getMode() == null ? TenantProvisioningService.SUSPENDED : request.getMode();
+        service.siteStatus(id, siteId, mode, request == null ? null : request.getReason());
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/tenants/{id}/sites/{siteId}/resume")
+    public ResponseEntity<Void> resumeSite(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                           @PathVariable("id") String id, @PathVariable("siteId") String siteId) {
+        guard.check(key);
+        service.siteStatus(id, siteId, TenantProvisioningService.ACTIVE, null);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/tenants/{id}/users")
+    public ProvisionUserResult createUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                          @PathVariable("id") String id, @RequestBody ProvisionUserRequest request) {
+        guard.check(key);
+        return service.createUser(id, request);
+    }
+
+    @PostMapping("/tenants/{id}/users/{accountId}/deactivate")
+    public ResponseEntity<Void> deactivateUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                               @PathVariable("id") String id, @PathVariable("accountId") String accountId) {
+        guard.check(key);
+        service.userActive(id, accountId, false);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/tenants/{id}/users/{accountId}/activate")
+    public ResponseEntity<Void> activateUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                             @PathVariable("id") String id, @PathVariable("accountId") String accountId) {
+        guard.check(key);
+        service.userActive(id, accountId, true);
+        return ResponseEntity.noContent().build();
+    }
+
+    /** kesalahan provisioning dijawab dengan kodenya sendiri; pesan aman ditampilkan di oniv-account */
+    @ExceptionHandler(TenantDatabaseException.class)
+    public ResponseEntity<Map<String, Object>> failure(TenantDatabaseException e) {
+        if (e.getStatus() >= 500 && e.getStatus() != 501) log.error("provisioning gagal: {}", e.getMessage(), e);
+        else log.warn("provisioning ditolak {}: {}", e.getStatus(), e.getMessage());
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("code", e.getStatus());
+        body.put("message", e.getMessage());
+        return ResponseEntity.status(e.getStatus()).body(body);
+    }
+}

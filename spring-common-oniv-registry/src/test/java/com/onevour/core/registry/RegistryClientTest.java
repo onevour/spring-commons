@@ -1,6 +1,7 @@
 package com.onevour.core.registry;
 
 import com.onevour.core.registry.model.RegistryPage;
+import com.onevour.core.registry.model.RegistryDatabase;
 import com.onevour.core.registry.model.RegistryTenant;
 import com.onevour.core.registry.model.RegistryTenantRequest;
 import com.sun.net.httpserver.HttpExchange;
@@ -80,6 +81,22 @@ class RegistryClientTest {
         assertThat(tenant.get().getDatabase().jdbcUrl()).isEqualTo("jdbc:mariadb://mariadb-sds:3306/sds_mobile_shared");
         assertThat(tenant.get().getAttributes()).containsKey("modules");
         assertThat(tenant.get().getModifiedDate()).isEqualTo(1797342849646L);
+    }
+
+    @Test
+    void shouldReadMainDatabaseWhenRegistryMarkedOne() {
+        // Arrange
+        response = "{\"code\":200,\"message\":\"success\",\"result\":{\"db_key\":\"sds_mobile\",\"database_name\":\"sds_mobile\","
+                + "\"main\":true,\"node\":{\"node_key\":\"mariadb-sds\",\"engine\":\"mariadb\",\"host\":\"mariadb-sds\",\"port\":3306,\"tier\":\"SHARED\"}}}";
+
+        // Act
+        Optional<RegistryDatabase> main = client.mainDatabase();
+
+        // Assert
+        assertThat(requests).containsExactly("GET /internal/applications/SALESMAN/databases?main=true key=test-key");
+        assertThat(main).isPresent();
+        assertThat(main.get().isMain()).isTrue();
+        assertThat(main.get().jdbcUrl()).isEqualTo("jdbc:mariadb://mariadb-sds:3306/sds_mobile");
     }
 
     @Test

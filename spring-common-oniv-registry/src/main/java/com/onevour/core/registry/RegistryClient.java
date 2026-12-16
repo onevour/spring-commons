@@ -169,6 +169,11 @@ public class RegistryClient {
         return optional(() -> get(applicationPath() + "/databases/" + encode(dbKey), RegistryDatabase.class));
     }
 
+    /** database utama aplikasi (tabel global); kosong bila belum ditandai di registry */
+    public Optional<RegistryDatabase> mainDatabase() {
+        return optional(() -> get(applicationPath() + "/databases?main=true", RegistryDatabase.class));
+    }
+
     public RegistryDatabase saveDatabase(String dbKey, String nodeKey, String databaseName) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("node_key", nodeKey);

@@ -1,0 +1,55 @@
+package com.onevour.core.oniv.tenant.dialect;
+
+import java.util.Collections;
+import java.util.List;
+
+/** MariaDB (Salesman, CSA, DRC). */
+public class MariaDbDialect implements DatabaseDialect {
+
+    /** parameter baku semua node MariaDB; tidak disetel per aplikasi */
+    /** assureReadOnly: setReadOnly(true) benar-benar menjadikan sesi read-only (tenant yang sedang pindah DB) */
+    static final String PARAMS = "?useUnicode=true&characterEncoding=UTF-8&assureReadOnly=true";
+
+    @Override
+    public String driverClassName() {
+        return "org.mariadb.jdbc.Driver";
+    }
+
+    @Override
+    public String jdbcUrl(String host, int port, String database) {
+        return "jdbc:mariadb://" + host + ":" + port + "/" + DatabaseDialect.requireName(database) + PARAMS;
+    }
+
+    @Override
+    public String serverUrl(String host, int port) {
+        return "jdbc:mariadb://" + host + ":" + port + "/" + PARAMS;
+    }
+
+    @Override
+    public String sessionInitSql() {
+        return "SET time_zone = '+00:00'";
+    }
+
+    @Override
+    public String existsQuery() {
+        return "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?";
+    }
+
+    /**
+     * Hanya CREATE DATABASE: user runtime aplikasi sudah punya hak atas pola nama database aplikasinya
+     * (GRANT ALL ON `csa\_%`.*, disiapkan sekali per node), sehingga provisioner cukup punya hak CREATE tanpa GRANT
+     * OPTION.
+     */
+    @Override
+    public List<String> createDatabase(String database, String runtimeUser) {
+        String name = DatabaseDialect.requireName(database);
+        DatabaseDialect.requireUser(runtimeUser);
+        return Collections.singletonList(
+                "CREATE DATABASE IF NOT EXISTS `" + name + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+    }
+
+    @Override
+    public String dropDatabase(String database) {
+        return "DROP DATABASE IF EXISTS `" + DatabaseDialect.requireName(database) + "`";
+    }
+}

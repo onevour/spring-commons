@@ -21,6 +21,9 @@ public class RegistryDatabase {
 
     private RegistryNode node;
 
+    /** database utama aplikasi (tabel global, bukan tenant) */
+    private boolean main;
+
     /**
      * jdbc:postgresql://host:port/db atau jdbc:mariadb://host:port/db, tanpa parameter tambahan
      */

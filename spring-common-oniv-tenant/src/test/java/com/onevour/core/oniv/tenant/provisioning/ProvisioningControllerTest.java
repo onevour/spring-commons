@@ -1,0 +1,110 @@
+package com.onevour.core.oniv.tenant.provisioning;
+
+import com.onevour.core.oniv.tenant.RoutedTenant;
+import com.onevour.core.oniv.tenant.move.TenantMoveService;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.TenantStatusResult;
+import com.onevour.core.registry.model.RegistryTenant;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.util.Optional;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class ProvisioningControllerTest {
+
+    private static final String KEY = "0123456789abcdef0123";
+
+    private final TenantProvisioningService service = mock(TenantProvisioningService.class);
+    private final TenantMoveService moves = mock(TenantMoveService.class);
+    private final MockMvc mvc = MockMvcBuilders.standaloneSetup(
+            new ProvisioningController(new ProvisioningKeyGuard(KEY), service, moves)).build();
+
+    @Test
+    void shouldCreateTenantWithSnakeCaseBodyWhenKeyIsRight() throws Exception {
+        // Arrange
+        ProvisionTenantResult result = new ProvisionTenantResult();
+        result.setExternalId("4-JTS0011");
+        when(service.create(any(ProvisionTenantRequest.class))).thenReturn(result);
+
+        // Act + Assert
+        mvc.perform(post("/api/internal/provisioning/tenants").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tenant_id\":\"oniv-1\",\"company_code\":\"4\",\"database\":{\"key\":\"n1\"},\"time_zone\":\"Asia/Jakarta\",\"brand_new\":1}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.external_id").value("4-JTS0011"));
+        verify(service).create(org.mockito.ArgumentMatchers.argThat(r -> "oniv-1".equals(r.getTenantId())
+                && "Asia/Jakarta".equals(r.getTimeZone()) && r.getExtras().containsKey("brand_new")));
+    }
+
+    @Test
+    void shouldRefuseWrongKey() throws Exception {
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/resume").header(ProvisioningKeyGuard.HEADER, "wrong"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(403));
+    }
+
+    @Test
+    void shouldAnswer501WhenAppDoesNotSupportFeature() throws Exception {
+        // Arrange
+        doThrow(new NotSupportedException("users")).when(service).userActive("4-A", "acc-1", false);
+
+        // Act + Assert
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/users/acc-1/deactivate").header(ProvisioningKeyGuard.HEADER, KEY))
+                .andExpect(status().isNotImplemented());
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/purge").header(ProvisioningKeyGuard.HEADER, KEY))
+                .andExpect(status().isNotImplemented());
+    }
+
+    @Test
+    void shouldReportMoveStatusBeforeRegistry() throws Exception {
+        // Arrange
+        RegistryTenant registry = new RegistryTenant();
+        registry.setTenantKey("4-A");
+        when(service.require("oniv-1")).thenReturn(new RoutedTenant(registry, null));
+        TenantStatusResult moving = new TenantStatusResult();
+        moving.setDbKey("csa_4_a");
+        moving.setMoveStatus("DONE");
+        when(moves.status("4-A")).thenReturn(Optional.of(moving));
+
+        // Act + Assert
+        mvc.perform(get("/api/internal/provisioning/tenants/oniv-1").header(ProvisioningKeyGuard.HEADER, KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.db_key").value("csa_4_a"))
+                .andExpect(jsonPath("$.move_status").value("DONE"));
+    }
+
+    @Test
+    void shouldAcceptMoveAndAnswerCodes() throws Exception {
+        // Arrange
+        RegistryTenant registry = new RegistryTenant();
+        registry.setTenantKey("4-A");
+        RoutedTenant tenant = new RoutedTenant(registry, null);
+        when(service.require("4-A")).thenReturn(tenant);
+        when(service.codes(eq("4-A"), any())).thenReturn("JTS0011");
+
+        // Act + Assert
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"database\":{\"key\":\"n2\",\"name\":\"x\"}}"))
+                .andExpect(status().isAccepted());
+        verify(moves).move(eq(tenant), any());
+        mvc.perform(put("/api/internal/provisioning/tenants/4-A/codes").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"company_code\":\"4\",\"site_code\":\"JTS0011\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.site_id").value("JTS0011"));
+    }
+}
