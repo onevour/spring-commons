@@ -76,6 +76,7 @@ dependencies {
     testImplementation "com.zaxxer:HikariCP"
     testImplementation "org.springframework.vault:spring-vault-core"
     testImplementation "com.fasterxml.jackson.core:jackson-databind"
+    testImplementation "com.h2database:h2"
     testCompileOnly 'org.projectlombok:lombok'
     testAnnotationProcessor 'org.projectlombok:lombok'
 }

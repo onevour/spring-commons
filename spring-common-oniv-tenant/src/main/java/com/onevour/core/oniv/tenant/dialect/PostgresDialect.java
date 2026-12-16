@@ -44,4 +44,66 @@ public class PostgresDialect implements DatabaseDialect {
     public String dropDatabase(String database) {
         return "DROP DATABASE IF EXISTS \"" + DatabaseDialect.requireName(database) + "\"";
     }
+
+    private static final java.util.regex.Pattern NEXTVAL = java.util.regex.Pattern.compile("nextval\\('([^']+)'");
+
+    @Override
+    public String quote(String identifier) {
+        return "\"" + DatabaseDialect.requireIdentifier(identifier) + "\"";
+    }
+
+    @Override
+    public boolean hasUserTriggers(java.sql.Connection connection, String table) throws java.sql.SQLException {
+        String sql = "SELECT 1 FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+                + "WHERE NOT g.tgisinternal AND n.nspname = current_schema() AND c.relname = ?";
+        try (java.sql.PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, table);
+            try (java.sql.ResultSet rows = statement.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
+    /**
+     * Di dalam transaksi batch: ALTER TABLE ikut transaksi PostgreSQL, jadi trigger hanya mati untuk transaksi ini dan
+     * menyala lagi sebelum commit; tenant lain tidak pernah melihatnya mati. Butuh user runtime pemilik tabel.
+     */
+    @Override
+    public String disableTriggers(String table) {
+        return "ALTER TABLE " + quote(table) + " DISABLE TRIGGER USER";
+    }
+
+    @Override
+    public String enableTriggers(String table) {
+        return "ALTER TABLE " + quote(table) + " ENABLE TRIGGER USER";
+    }
+
+    @Override
+    public void advanceSequences(java.sql.Connection connection, String table) throws java.sql.SQLException {
+        java.util.Map<String, String> sequences = new java.util.LinkedHashMap<>();
+        String sql = "SELECT column_name, coalesce(pg_get_serial_sequence(quote_ident(table_name), column_name), column_default) "
+                + "FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? "
+                + "AND (column_default LIKE 'nextval(%' OR is_identity = 'YES')";
+        try (java.sql.PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, table);
+            try (java.sql.ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    String sequence = rows.getString(2);
+                    if (sequence == null) continue;
+                    java.util.regex.Matcher matcher = NEXTVAL.matcher(sequence);
+                    if (matcher.find()) sequences.put(rows.getString(1), matcher.group(1));
+                    else if (!sequence.contains("(")) sequences.put(rows.getString(1), sequence);
+                }
+            }
+        }
+        for (java.util.Map.Entry<String, String> e : sequences.entrySet()) {
+            // nama sequence dari katalog PostgreSQL, bukan dari input; nilai dibaca lewat regclass
+            String advance = "SELECT setval(?::regclass, x.m) FROM (SELECT max(" + quote(e.getKey()) + ") AS m FROM " + quote(table)
+                    + ") x WHERE x.m IS NOT NULL AND x.m > (SELECT last_value FROM " + e.getValue() + ")";
+            try (java.sql.PreparedStatement statement = connection.prepareStatement(advance)) {
+                statement.setString(1, e.getValue());
+                statement.executeQuery().close();
+            }
+        }
+    }
 }

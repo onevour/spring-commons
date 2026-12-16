@@ -40,6 +40,50 @@ public interface DatabaseDialect {
     /** perintah menghapus database tenant (purge setelah masa tunggu) */
     String dropDatabase(String database);
 
+    /** nama tabel / kolom yang boleh dipakai pindah DB tanpa escape tambahan */
+    Pattern IDENTIFIER = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]{0,63}$");
+
+    /** nama tabel / kolom dengan kutip engine; nama di luar {@link #IDENTIFIER} ditolak */
+    String quote(String identifier);
+
+    /** perintah sesi koneksi tujuan sebelum salin / hapus pindah DB (mis. MariaDB mematikan cek foreign key sesi) */
+    default List<String> beforeMove() {
+        return java.util.Collections.emptyList();
+    }
+
+    /** kebalikan {@link #beforeMove}, dijalankan sebelum koneksi dikembalikan ke pool */
+    default List<String> afterMove() {
+        return java.util.Collections.emptyList();
+    }
+
+    /**
+     * true bila tabel punya trigger buatan aplikasi yang harus dimatikan selama baris disalin (trigger bisa mengubah /
+     * menggandakan baris salinan)
+     */
+    default boolean hasUserTriggers(java.sql.Connection connection, String table) throws java.sql.SQLException {
+        return false;
+    }
+
+    /** perintah mematikan trigger aplikasi tabel di dalam transaksi batch (hanya dipanggil bila hasUserTriggers) */
+    default String disableTriggers(String table) {
+        throw new UnsupportedOperationException("trigger tidak bisa dimatikan di engine ini");
+    }
+
+    default String enableTriggers(String table) {
+        throw new UnsupportedOperationException("trigger tidak bisa dimatikan di engine ini");
+    }
+
+    /** naikkan sequence tabel sampai nilai terbesar hasil salin, supaya INSERT berikutnya tidak bentrok */
+    default void advanceSequences(java.sql.Connection connection, String table) throws java.sql.SQLException {
+    }
+
+    static String requireIdentifier(String identifier) {
+        if (identifier == null || !IDENTIFIER.matcher(identifier).matches()) {
+            throw new IllegalArgumentException("nama tabel / kolom tidak didukung: " + identifier);
+        }
+        return identifier;
+    }
+
     static String requireName(String database) {
         if (database == null || !DATABASE_NAME.matcher(database).matches()) {
             throw new IllegalArgumentException("nama database tidak valid: " + database);

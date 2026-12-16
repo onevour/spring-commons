@@ -25,7 +25,8 @@ import java.util.concurrent.Executor;
  * permintaan dijawab segera, pekerjaan berjalan di latar, satu pindah pada satu waktu:
  * <ol>
  * <li>READ_ONLY: tenant hanya baca (registry MOVING); tunggu instance lain melihatnya.</li>
- * <li>COPYING: database tujuan dibuat, dimigrasi, data disalin ({@link TenantDataMover}).</li>
+ * <li>COPYING: database tujuan dibuat, dimigrasi, data disalin per batch ({@link TenantRows}, tabel dari
+ * {@link TenantDataMover}).</li>
  * <li>SWITCHING: GET status menjawab DONE dengan database tujuan; tunggu oniv mengganti database di registry.</li>
  * <li>CLEANING: registry sudah di tujuan; tunggu instance lain, data di asal dihapus.</li>
  * </ol>
@@ -54,14 +55,14 @@ public class TenantMoveService {
     private final TenantPools pools;
     private final TenantDatabaseCreator creator;
     private final TenantSchema schema;
-    private final TenantDataMover mover;
+    private final TenantRows mover;
     private final MoveStore store;
     private final Executor executor;
     private final Sleeper sleeper;
     private final Clock clock;
 
     public TenantMoveService(TenantRouting routing, NodeCatalog catalog, TenantPools pools, TenantDatabaseCreator creator,
-                             TenantSchema schema, TenantDataMover mover, MoveStore store, Executor executor,
+                             TenantSchema schema, TenantRows mover, MoveStore store, Executor executor,
                              Sleeper sleeper, Clock clock) {
         this.routing = routing;
         this.catalog = catalog;

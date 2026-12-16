@@ -56,15 +56,18 @@ class TenantMoveServiceTest {
         }
     };
 
-    private final TenantDataMover mover = new TenantDataMover() {
+    private final TenantRows mover = new TenantRows(Engine.MARIADB.getDialect(), new TenantDataMover() {
+    }) {
         @Override
-        public void copy(DataSource source, DataSource target, RoutedTenant tenant) {
+        public long copy(DataSource source, DataSource target, RoutedTenant tenant) {
             events.add("copy " + name(source) + " -> " + name(target));
+            return 0;
         }
 
         @Override
-        public void remove(DataSource dataSource, RoutedTenant tenant) {
+        public long remove(DataSource dataSource, RoutedTenant tenant) {
             events.add("remove " + name(dataSource));
+            return 0;
         }
     };
 
@@ -146,15 +149,17 @@ class TenantMoveServiceTest {
         // Arrange
         when(routing.require("4-A")).thenReturn(tenant(source, RegistryMove.MOVING));
         when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, RegistryMove.MOVING)));
-        TenantMoveService failing = new TenantMoveService(routing, catalog, pools, creator, schema, new TenantDataMover() {
+        TenantMoveService failing = new TenantMoveService(routing, catalog, pools, creator, schema, new TenantRows(Engine.MARIADB.getDialect(), new TenantDataMover() {
+        }) {
             @Override
-            public void copy(DataSource s, DataSource t, RoutedTenant tenant) {
+            public long copy(DataSource s, DataSource t, RoutedTenant tenant) {
                 throw new IllegalStateException("disk penuh");
             }
 
             @Override
-            public void remove(DataSource dataSource, RoutedTenant tenant) {
+            public long remove(DataSource dataSource, RoutedTenant tenant) {
                 events.add("remove " + name(dataSource));
+                return 0;
             }
         }, store, Runnable::run, duration -> { }, Clock.systemUTC());
 

@@ -220,19 +220,36 @@ diberikan adalah database tenant itu.
 
 ### TenantDataMover
 
+Aplikasi hanya menyebut tabel tenant dan syarat barisnya. Salin dan hapus dikerjakan library (`TenantRows`), sama di
+semua aplikasi dan engine.
+
 ```java
 @Component
-public class ErpTenantDataMover implements TenantDataMover {
+public class CsaTenantDataMover implements TenantDataMover {
     @Override
-    public void copy(DataSource source, DataSource target, RoutedTenant tenant) { /* salin baris tenant */ }
-
-    @Override
-    public void remove(DataSource dataSource, RoutedTenant tenant) { /* hapus baris tenant */ }
+    public List<TenantTable> tables(Connection connection, RoutedTenant tenant, MovePurpose purpose) throws SQLException {
+        List<TenantTable> tables = new ArrayList<>();
+        for (String name : TenantTables.withColumns(connection, "company_id", "site_id")) {
+            tables.add(TenantTable.rows(name, "`company_id` = ? AND `site_id` = ?", company, site));
+        }
+        return tables;
+    }
 }
 ```
 
-Hook ini menentukan baris mana milik tenant (database SHARED berisi banyak tenant). Database tujuan sudah dimigrasi dan
-kosong untuk tenant ini saat `copy` dipanggil. Tanpa bean ini, pindah DB menjawab 501.
+| Bagian | Arti |
+| --- | --- |
+| `tables(connection, tenant, COPY / REMOVE)` | daftar tabel, induk dulu; hapus memakai urutan terbalik. Tabel yang tidak boleh dihapus tidak dimasukkan ke daftar `REMOVE` |
+| `TenantTable.rows(name, where, params...)` | baris tenant; parameter `?` berurutan, `Collection` diikat sebagai array (PostgreSQL `= any(?)`) |
+| `TenantTable.all(name)` | semua baris (katalog global) |
+| `.onlyIfTargetEmpty()` | disalin hanya bila tujuan belum punya barisnya (katalog, data company yang dipakai beberapa site) |
+| `.removeOnly()` | tidak disalin, hanya dihapus (sesi login, kode sekali pakai) |
+| `.newIds(col)` / `.newIdsWhenTargetShared(col)` | kolom auto id tidak disalin, tujuan memberi id baru (urutan tetap). Hanya untuk tabel tanpa anak yang merujuk id itu |
+| `prepare(connection)` | dijalankan di awal setiap transaksi (mis. HR menyalakan `app.bypass_rls`) |
+| `beforeCopy(source, target, tables)` | cek tambahan sebelum baris pertama ditulis (mis. ERP menyebut username yang sudah dipakai company lain) |
+| `TenantTables.columns / withColumns / foreignParents / order` | bantuan mencari tabel dari skema dan mengurutkan induk dulu |
+
+Tanpa bean ini, pindah DB menjawab 501.
 
 ## Provisioning API
 
@@ -287,10 +304,27 @@ tabel `oniv_tenant_move` di database utama (dibuat otomatis).
 | Langkah | Isi |
 | --- | --- |
 | `READ_ONLY` | tenant maintenance; tunggu semua instance membaca ulang registry dan request yang berjalan selesai |
-| `COPYING` | database tujuan dibuat, `TenantSchema.migrate`, lalu `TenantDataMover.copy` |
+| `COPYING` | database tujuan dibuat, `TenantSchema.migrate`, lalu baris disalin per batch (`TenantRows.copy`) |
 | `SWITCHING` | `GET /tenants/{id}` menjawab DONE dengan database tujuan; tunggu oniv mengganti database di registry |
-| `CLEANING` | registry sudah di tujuan; tunggu instance lain, lalu `TenantDataMover.remove` di database asal |
+| `CLEANING` | registry sudah di tujuan; tunggu instance lain, lalu baris tenant dihapus dari database asal (`TenantRows.remove`) |
 | `DONE` / `FAILED` | selesai, atau gagal |
+
+Cara `TenantRows` menyalin, sama di semua aplikasi:
+
+1. Database asal dibaca dalam satu transaksi baca (satu snapshot), bertahap per 500 baris.
+2. Sebelum menulis apa pun: tabel tujuan yang sudah berisi baris tenant ini menggagalkan pindah, lalu `beforeCopy`.
+3. Tujuan ditulis dan di-commit per 500 baris. Tenant besar tidak menahan satu transaksi panjang di server tujuan, jadi
+   aman juga untuk server lain atau jarak jauh.
+4. Trigger aplikasi (PostgreSQL) dimatikan hanya di dalam transaksi batch itu dan menyala lagi sebelum commit. MariaDB
+   mematikan cek foreign key untuk sesi itu saja.
+5. Jumlah baris per tabel dicocokkan (asal, disalin, tujuan), lalu sequence tujuan dinaikkan.
+6. Gagal di tengah: semua baris tenant yang sudah masuk tujuan dihapus lagi (anak dulu), sehingga tujuan kembali
+   seperti semula.
+
+Pindah ke server lain berjalan dengan cara yang sama, karena library membuka pool ke kedua node. Syaratnya: node tujuan
+terdaftar di `reg_node`, engine sama (beda engine = 422), role Vault `<role>-<node>` dan `db-provisioner-<node>` ada,
+dan server aplikasi bisa menjangkau node itu. Id baris tidak diubah (kecuali tabel `newIds`), jadi key unik yang sudah
+dipakai tenant lain di tujuan menggagalkan pindah dengan pesan jelas.
 
 Bila gagal sebelum registry diganti, tenant tetap di database asal dan salinan di tujuan dihapus. Saat aplikasi start,
 pindah yang terputus di `READ_ONLY` / `COPYING` ditandai `FAILED`, sedangkan yang terputus di `SWITCHING` / `CLEANING`
@@ -350,7 +384,7 @@ supaya klien hanya melihat satu bentuk error.
    `local`.
 3. Registry: database utama aplikasi ditandai `is_main`, dan semua tenant lama sudah ada di `reg_tenant`.
 4. Vault: role runtime `<role>[-<node>]`, role `db-provisioner[-<node>]`, dan `app.provisioning.key` di KV.
-5. Implementasikan `TenantSchema`, `TenantSeeder`, dan `TenantDataMover`, lengkap dengan unit test.
+5. Implementasikan `TenantSchema`, `TenantSeeder`, dan `TenantDataMover` (cukup daftar tabel), lengkap dengan unit test.
 6. Filter request: isi `TenantContext`, tolak `SUSPENDED`, `READ_ONLY` (tulis), dan sedang pindah (semua method).
 7. Job dan listener: lewati tenant yang sedang pindah.
 8. oniv-account: URL provisioning aplikasi = `<base>/api/internal/provisioning`.
@@ -363,3 +397,5 @@ supaya klien hanya melihat satu bentuk error.
 - `require()` belum menyelesaikan oniv id milik site.
 - `purge` (hapus database setelah 90 hari) belum diseragamkan dan menjawab 501.
 - Satu pindah DB pada satu waktu per instance; catatan pindah ada di `oniv_tenant_move` database utama.
+- Selama batch PostgreSQL berjalan pada tabel ber-trigger, `ALTER TABLE ... DISABLE TRIGGER` mengunci tabel itu sebentar
+  (satu batch) untuk tenant lain di database yang sama. User runtime harus pemilik tabel.

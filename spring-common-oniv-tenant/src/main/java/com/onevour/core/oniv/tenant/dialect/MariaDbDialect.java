@@ -52,4 +52,20 @@ public class MariaDbDialect implements DatabaseDialect {
     public String dropDatabase(String database) {
         return "DROP DATABASE IF EXISTS `" + DatabaseDialect.requireName(database) + "`";
     }
+
+    @Override
+    public String quote(String identifier) {
+        return "`" + DatabaseDialect.requireIdentifier(identifier) + "`";
+    }
+
+    /** cek foreign key hanya untuk sesi koneksi ini; auto_increment naik sendiri mengikuti id yang disalin */
+    @Override
+    public List<String> beforeMove() {
+        return Collections.singletonList("SET FOREIGN_KEY_CHECKS = 0");
+    }
+
+    @Override
+    public List<String> afterMove() {
+        return Collections.singletonList("SET FOREIGN_KEY_CHECKS = 1");
+    }
 }

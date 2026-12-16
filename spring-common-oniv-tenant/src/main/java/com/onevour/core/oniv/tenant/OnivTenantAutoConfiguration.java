@@ -3,6 +3,7 @@ package com.onevour.core.oniv.tenant;
 import com.onevour.core.oniv.tenant.move.JdbcMoveStore;
 import com.onevour.core.oniv.tenant.move.MoveStore;
 import com.onevour.core.oniv.tenant.move.TenantDataMover;
+import com.onevour.core.oniv.tenant.move.TenantRows;
 import com.onevour.core.oniv.tenant.move.TenantMoveService;
 import com.onevour.core.oniv.tenant.provisioning.ProvisioningController;
 import com.onevour.core.oniv.tenant.provisioning.ProvisioningKeyGuard;
@@ -150,10 +151,12 @@ public class OnivTenantAutoConfiguration {
         public TenantMoveService tenantMoveService(TenantRouting routing, NodeCatalog catalog, TenantPools pools,
                                                    TenantDatabaseCreator creator, TenantSchema schema,
                                                    ObjectProvider<TenantDataMover> mover, MoveStore store,
+                                                   TenantDatabaseProperties properties,
                                                    ExecutorService tenantMoveExecutor) {
             TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
             });
-            return new TenantMoveService(routing, catalog, pools, creator, schema, dataMover, store, tenantMoveExecutor,
+            TenantRows rows = new TenantRows(properties.getEngine().getDialect(), dataMover);
+            return new TenantMoveService(routing, catalog, pools, creator, schema, rows, store, tenantMoveExecutor,
                     duration -> Thread.sleep(duration.toMillis()), Clock.systemUTC());
         }
 
