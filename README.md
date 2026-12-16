@@ -6,6 +6,10 @@ Kumpulan library untuk mempercepat pembuatan service Spring Boot 2.7 (Java 11).
 - `spring-common`: pola MVC, RestRepository (klien HTTP deklaratif), utilitas
 - `spring-common-jpa`: entity dasar dengan kolom audit, history otomatis ke tabel `_his`
 - `spring-common-crypto`: AES dan RSA dengan pemuat kunci dari string, Base64, file, atau MinIO
+- `spring-common-vault-db`: user database dari Vault, dirotasi tanpa restart ([README](spring-common-vault-db/README.md))
+- `spring-common-oniv-registry`: klien oniv-application-registry ([README](spring-common-oniv-registry/README.md))
+- `spring-common-oniv-tenant`: satu mekanisme database tenant untuk aplikasi integrasi oniv: database dari registry,
+  user dari Vault, provisioning API, pindah DB ([README](spring-common-oniv-tenant/README.md))
 
 ## Tutorial
 1. [Setup](mkdocs/docs/001_SETUP.MD)

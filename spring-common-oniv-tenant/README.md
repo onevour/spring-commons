@@ -1,0 +1,365 @@
+# spring-common-oniv-tenant
+
+Satu mekanisme database tenant untuk semua aplikasi yang terintegrasi dengan oniv-account: ERP (sds-desktop-api),
+HR (sds-absence-api), Salesman (sds-mobile-api), CSA (csa-express-api), dan DRC (drc-mobile). Tujuannya **paham satu,
+paham semua**: config, tabel, path provisioning, role Vault, dan alur pindah DB sama di setiap aplikasi; yang berbeda
+hanya hook data bisnis.
+
+Aturan bersama ada di engineering-standard `standards/oniv-tenant-database.md`. Dokumen ini menjelaskan cara memakai
+library-nya.
+
+Library ini memakai:
+
+- [`spring-common-oniv-registry`](../spring-common-oniv-registry/README.md): peta tenant dan database dibaca dari
+  oniv-application-registry (`reg_tenant`, `reg_tenant_site`, `reg_database`, `reg_node`).
+- [`spring-common-vault-db`](../spring-common-vault-db/README.md): user database dari Vault, dirotasi tanpa restart.
+
+Library ini tidak dipakai oleh sds-dashboard-api, oniv-application-registry, dan drc-admin-api, karena ketiganya
+berdiri sendiri dan tidak punya database tenant.
+
+## Isi
+
+- [Prinsip](#prinsip)
+- [Pemakaian](#pemakaian)
+- [Konfigurasi](#konfigurasi)
+- [Database utama dan database tenant](#database-utama-dan-database-tenant)
+- [Routing: TenantContext dan TenantRouting](#routing-tenantcontext-dan-tenantrouting)
+- [Hook aplikasi](#hook-aplikasi)
+- [Provisioning API](#provisioning-api)
+- [Pindah database](#pindah-database)
+- [Status tenant dan maintenance](#status-tenant-dan-maintenance)
+- [User database dan Vault](#user-database-dan-vault)
+- [Kode status error](#kode-status-error)
+- [Checklist aplikasi baru](#checklist-aplikasi-baru)
+- [Batasan yang diketahui](#batasan-yang-diketahui)
+
+## Prinsip
+
+1. **Tidak ada alamat atau user database di config.** Tidak ada host, URL, nama database, user, atau password di
+   `application.yaml`, env, maupun Consul. Database utama dan database tenant berasal dari registry; user berasal dari
+   Vault. Satu-satunya pengecualian adalah `app.database.local`, dan hanya untuk profil `local` / `test`.
+2. **Peta tenant hanya di satu tempat**, yaitu `reg_tenant` di registry. oniv-account satu-satunya penulis registry.
+   Aplikasi hanya membaca, tanpa tabel peta lokal.
+3. **Path provisioning sama di semua aplikasi**, yaitu `/api/internal/provisioning/tenants/...` dengan header
+   `X-Provisioning-Key`.
+4. **Satu role provisioner per node**, yaitu `db-provisioner[-<node>]`, dipakai bersama semua aplikasi di node itu.
+5. **Pindah DB = maintenance.** Selama data tenant dipindah, tidak ada yang boleh membaca atau menulis data tenant itu.
+6. **Versi library sama** di semua aplikasi.
+
+## Pemakaian
+
+```groovy
+// sementara, sampai tag JitPack dirilis
+repositories { mavenLocal() }
+dependencies {
+    implementation 'com.onevour.core:spring-common-oniv-tenant:2.1.0'
+}
+// setelah rilis:
+// implementation 'com.github.onevour.spring-commons:spring-common-oniv-tenant:<tag>'
+```
+
+Untuk publikasi lokal dari repo ini:
+
+```bash
+./gradlew :spring-common-oniv-tenant:test :spring-common-oniv-tenant:publishToMavenLocal
+```
+
+Aplikasi wajib menyediakan Spring Boot 2.7 web, JDBC, HikariCP, `spring-vault-core`, Jackson, serta driver database
+(PostgreSQL atau MariaDB). Library ini hanya mendeklarasikannya sebagai `compileOnly`.
+
+Auto-config `OnivTenantAutoConfiguration` aktif bila `app.database.engine` diisi. Auto-config ini berjalan sebelum
+`DataSourceAutoConfiguration`, jadi `spring.datasource.*` tidak dipakai dan sebaiknya dihapus.
+
+## Konfigurasi
+
+Satu-satunya config database aplikasi:
+
+```yaml
+app:
+  database:
+    engine: postgresql          # postgresql (ERP, HR) atau mariadb (Salesman, CSA, DRC)
+    vault:
+      role: sds-absence-api     # role runtime node utama; node lain = <role>-<node>
+    migrate-on-start: true      # opsional, default true
+
+onevour:
+  registry:
+    enabled: true               # wajib di dev / prod: database utama dibaca dari registry
+    url: http://oniv-application-registry:8095
+    application: HR
+    # key dari Vault KV (onevour.registry.key)
+  vault:
+    database:
+      enabled: true             # wajib di dev / prod: user database dari Vault
+      mode: static
+```
+
+Kunci provisioning `app.provisioning.key` disimpan di Vault KV `secret/<aplikasi>/<profil>`, tidak di yaml atau env.
+
+Profil `local` dan `test` (laptop, test) boleh memakai database utama sendiri tanpa registry dan tanpa Vault:
+
+```yaml
+app:
+  database:
+    local:
+      url: ${DB_URL:jdbc:postgresql://localhost:5432/sds_absence}
+      username: ${DB_USERNAME:postgres}
+      password: ${DB_PASSWORD:postgres}
+```
+
+Bila `app.database.local.url` diisi di profil lain, aplikasi menolak start. Engine di URL wajib sama dengan
+`app.database.engine`.
+
+Nilai lain sudah ditetapkan library dan tidak bisa diubah per aplikasi:
+
+| Nilai | Isi |
+| --- | --- |
+| pool per database | maksimal 10 koneksi, idle 10 menit, connect timeout 10 detik |
+| zona waktu sesi | PostgreSQL `SET TIME ZONE 'UTC'`, MariaDB `SET time_zone = '+00:00'` |
+| cache site per tenant | 30 detik; registry tidak terjangkau = daftar terakhir dipakai |
+
+## Database utama dan database tenant
+
+**Database utama** adalah database `reg_database` aplikasi itu yang bertanda `is_main` di registry (migrasi registry
+V5). Database ini dibaca sekali saat start dan dipakai untuk tabel global aplikasi serta tabel `oniv_tenant_move`.
+Bila registry belum menandai database utama, aplikasi gagal start dengan pesan
+`registry belum menandai database utama aplikasi ini (reg_database is_main)`.
+
+**Database tenant** adalah `reg_tenant.database` milik tenant. Satu database bisa berisi banyak tenant (`SHARED`) atau
+satu tenant saja (`DEDICATED`, `ISOLATED`). Pool dibuka saat pertama dipakai, satu pool per `node/nama database`
+(`DatabasePlacement.poolKey()`), sehingga tenant di database yang sama berbagi pool.
+
+Bean yang tersedia:
+
+| Bean | Guna |
+| --- | --- |
+| `TenantDataSource dataSource` (`@Primary`) | DataSource untuk JPA, JdbcTemplate, dan transaksi aplikasi; memilih database dari `TenantContext` |
+| `HikariDataSource mainDataSource` | pool database utama, untuk kode yang selalu bekerja di database utama |
+| `MainDatabase` | placement database utama (`getPlacement()`, `isLocal()`) |
+| `TenantRouting` | tenant, site, dan database dari registry beserta pool-nya |
+| `NodeCatalog`, `TenantPools`, `TenantDatabaseCreator` | dipakai library; aplikasi jarang memakainya langsung |
+
+## Routing: TenantContext dan TenantRouting
+
+`TenantDataSource` memilih database per koneksi dengan urutan berikut:
+
+1. Bila `TenantContext.current()` berisi tenant key, dipakai database tenant itu.
+2. Bila tidak ada tenant tetapi `TenantContext.currentDatabase()` berisi kunci database, dipakai database itu.
+3. Bila keduanya kosong, dipakai database utama.
+
+```java
+// aplikasi per tenant (ERP, Salesman, CSA, DRC): filter request mengisi tenant
+TenantContext.run(tenantKey, () -> service.doWork());
+String hasil = TenantContext.call(tenantKey, () -> repository.find(...));
+
+// aplikasi per database (HR): kunci = reg_database.db_key
+TenantContext.callInDatabase("shared2", () -> job.execute());
+```
+
+`TenantContext` disimpan per thread. Isi konteks **sebelum** transaksi dibuka, karena koneksi yang sudah terikat
+transaksi tidak berpindah database. Selalu bersihkan konteks di akhir request (`TenantContext.clear()` di `finally`);
+`call` / `run` / `callInDatabase` mengembalikan konteks sebelumnya secara otomatis.
+
+`TenantRouting` dipakai untuk membaca registry:
+
+| Method | Isi |
+| --- | --- |
+| `find(key)` | tenant (`RoutedTenant`) dari tenant key; kunci `company-site` diselesaikan lewat site company |
+| `require(key)` | seperti `find`, tetapi 404 bila tidak ada, 423 bila tidak aktif, 409 bila belum punya database |
+| `findByOnivTenantId(id)`, `findByLoginCode(code)` | cari tenant dari id oniv atau kode login |
+| `sites(tenant)` | site company dari `reg_tenant_site` (cache 30 detik) |
+| `all()`, `usableKeys()` | semua tenant aplikasi, dan kunci tenant yang aktif atau read-only |
+| `dataSource(tenant)` | pool database tenant |
+| `databases()`, `sameDatabase(tenant)` | satu tenant per database (dilewati bila sedang pindah); tenant lain di database yang sama |
+| `databaseKeys()`, `databaseDataSource(dbKey)` | kunci `reg_database.db_key` yang dipakai aplikasi dan pool-nya (404 bila kunci tidak terdaftar) |
+| `evict(key)`, `put(tenant)` | buang atau isi cache satu tenant |
+
+`RoutedTenant` memberi `isActive()`, `isUsable()` (aktif atau read-only), `isReadOnly()` (READ_ONLY atau sedang pindah),
+dan `isMoving()` (sedang pindah DB).
+
+## Hook aplikasi
+
+Hanya tiga interface ini yang boleh berbeda antar aplikasi. Provisioning API aktif bila aplikasi menyediakan bean
+`TenantSchema` **dan** `TenantSeeder`.
+
+### TenantSchema
+
+```java
+@Component
+public class HrTenantSchema implements TenantSchema {
+    @Override
+    public void migrate(DataSource dataSource, RoutedTenant tenant) {
+        // Flyway lokasi tenant, tanpa data dummy; wajib idempoten
+    }
+}
+```
+
+`migrate` dipanggil saat tenant dibuat, saat database tujuan pindah DB disiapkan, dan saat start untuk semua tenant
+bila `app.database.migrate-on-start=true`. Tenant yang gagal dimigrasi saat start hanya dicatat di log; tenant lain
+tetap berjalan. Banyak tenant bisa berada di satu database, jadi sebaiknya migrasi dilakukan sekali per `poolKey`.
+
+### TenantSeeder
+
+Isi data bisnis tenant. Semua method wajib idempoten, karena oniv-account mengulang job yang gagal. Fitur yang tidak
+di-override menjawab 501.
+
+| Method | Dipanggil oleh | Catatan |
+| --- | --- | --- |
+| `tenantKey(request)` | `POST /tenants` sebelum seed | isi bila kunci sudah diketahui (mis. id dari sequence); library mendaftarkan tenant lalu menjalankan `seed` di dalam `TenantContext`-nya, sehingga JPA bisa dipakai |
+| `seed(ds, tenant, request)` | `POST /tenants` | company, site pertama, admin; wajib mengisi `external_id` (= tenant key registry) |
+| `modules(...)` | `PUT /tenants/{id}/modules` | daftar juga disimpan di atribut registry `modules` |
+| `limits(...)` | `PUT /tenants/{id}/limits` | juga disimpan di atribut registry `limits` |
+| `codes(...)` | `PUT /tenants/{id}/codes` | CID / SID dari oniv; balikan `site_id` aplikasi |
+| `statusChanged(...)` | suspend / resume | registry sudah berubah; mis. cabut sesi login |
+| `siteTenantKey(parent, request)` | `POST /tenants/{id}/sites` | aplikasi per site: site = tenant baru di database company |
+| `addSite`, `updateSite`, `siteStatus` | endpoint site | site tambahan, perubahan site, status site |
+| `createUser`, `userActive` | endpoint user | user anggota dari oniv |
+
+Semua hook untuk tenant yang sudah dikenal berjalan di dalam `TenantContext` tenant itu, dan `DataSource` yang
+diberikan adalah database tenant itu.
+
+### TenantDataMover
+
+```java
+@Component
+public class ErpTenantDataMover implements TenantDataMover {
+    @Override
+    public void copy(DataSource source, DataSource target, RoutedTenant tenant) { /* salin baris tenant */ }
+
+    @Override
+    public void remove(DataSource dataSource, RoutedTenant tenant) { /* hapus baris tenant */ }
+}
+```
+
+Hook ini menentukan baris mana milik tenant (database SHARED berisi banyak tenant). Database tujuan sudah dimigrasi dan
+kosong untuk tenant ini saat `copy` dipanggil. Tanpa bean ini, pindah DB menjawab 501.
+
+## Provisioning API
+
+Base path selalu `/api/internal/provisioning`. Library menghitung mapping dari `server.servlet.context-path`:
+
+| context-path | mapping controller |
+| --- | --- |
+| kosong | `/api/internal/provisioning` |
+| `/api` | `/internal/provisioning` |
+| lainnya | aplikasi menolak start |
+
+Header `X-Provisioning-Key` dibandingkan constant-time dengan `app.provisioning.key`. Kunci kosong atau kurang dari 16
+karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh berupa tenant key registry
+(`external_id`) atau `tenant_id` oniv.
+
+| Method | Path | Hasil |
+| --- | --- | --- |
+| POST | `/tenants` | 200 `{external_id, login_url, admin_username, site_id, ...}` |
+| GET | `/tenants/{id}` | status tenant dan status pindah DB |
+| PUT | `/tenants/{id}/modules` | 204 |
+| PUT | `/tenants/{id}/limits` | 204 |
+| PUT | `/tenants/{id}/codes` | 200 `{site_id}` |
+| POST | `/tenants/{id}/suspend` | 204; body `{reason, mode}`, `mode` = `SUSPENDED` (default) atau `READ_ONLY` |
+| POST | `/tenants/{id}/resume` | 204 |
+| POST | `/tenants/{id}/move` | 202; pindah berjalan di latar |
+| POST | `/tenants/{id}/placement/evict` | 204; baca ulang tenant dari registry |
+| POST | `/tenants/{id}/purge` | 501; hapus database setelah 90 hari belum diseragamkan |
+| POST | `/tenants/{id}/sites` | 200 `{site_id, login_url}` |
+| PUT | `/tenants/{id}/sites/{siteId}` | 204 |
+| POST | `/tenants/{id}/sites/{siteId}/suspend` | 204 |
+| POST | `/tenants/{id}/sites/{siteId}/resume` | 204 |
+| POST | `/tenants/{id}/users` | 200 `{user_id}` |
+| POST | `/tenants/{id}/users/{accountId}/deactivate` | 204 |
+| POST | `/tenants/{id}/users/{accountId}/activate` | 204 |
+
+Alur `POST /tenants`:
+
+1. Payload `database` (`key` node, `name`, `engine`, `host`, `port`, `tier`) dari oniv-account dibaca menjadi
+   `DatabasePlacement`.
+2. Database fisik dibuat dengan user provisioner node (`TenantDatabaseCreator`). Bila sudah ada, database lama dipakai.
+3. `TenantSchema.migrate`, lalu `TenantSeeder.seed`.
+4. oniv-account mencatat hasilnya di registry. Sampai saat itu library menyimpan tenant sementara di cache.
+
+Respons gagal berbentuk `{"message": "..."}` dengan status dari `TenantDatabaseException`.
+
+## Pindah database
+
+oniv-account menandai tenant `MOVING` di registry, lalu memanggil `POST /tenants/{id}/move` dengan body
+`{"database": {...}}`. Pekerjaan berjalan di latar (`TenantMoveService`), satu pindah pada satu waktu, dan dicatat di
+tabel `oniv_tenant_move` di database utama (dibuat otomatis).
+
+| Langkah | Isi |
+| --- | --- |
+| `READ_ONLY` | tenant maintenance; tunggu semua instance membaca ulang registry dan request yang berjalan selesai |
+| `COPYING` | database tujuan dibuat, `TenantSchema.migrate`, lalu `TenantDataMover.copy` |
+| `SWITCHING` | `GET /tenants/{id}` menjawab DONE dengan database tujuan; tunggu oniv mengganti database di registry |
+| `CLEANING` | registry sudah di tujuan; tunggu instance lain, lalu `TenantDataMover.remove` di database asal |
+| `DONE` / `FAILED` | selesai, atau gagal |
+
+Bila gagal sebelum registry diganti, tenant tetap di database asal dan salinan di tujuan dihapus. Saat aplikasi start,
+pindah yang terputus di `READ_ONLY` / `COPYING` ditandai `FAILED`, sedangkan yang terputus di `SWITCHING` / `CLEANING`
+dilanjutkan.
+
+## Status tenant dan maintenance
+
+| Status registry | Library | Aplikasi (filter / interceptor) |
+| --- | --- | --- |
+| `ACTIVE` | normal | normal |
+| `READ_ONLY` | pool tetap dibuka | tulis ditolak 403 `SUBSCRIPTION_READ_ONLY`, baca boleh |
+| `SUSPENDED` | `TenantDataSource` menolak 423 | semua request ditolak 403 `SUBSCRIPTION_SUSPENDED` |
+| sedang pindah (`move.status = MOVING`) | `TenantDataSource` menolak 503; hook provisioning menjawab 409 (oniv mengulang) | **maintenance**: baca dan tulis ditolak 403 `TENANT_MOVING` |
+
+Aturan maintenance berlaku untuk request, job, dan listener: selama pindah, data tenant tidak boleh dibaca maupun
+ditulis. `GET /tenants/{id}` dan `placement/evict` tetap boleh, supaya oniv bisa memantau pindah. ERP masih mengizinkan
+logout selama maintenance.
+
+Status site (`reg_tenant_site.status`) dibaca lewat `TenantRouting.sites(tenant)`. Status yang berlaku untuk sebuah
+site adalah yang paling ketat dari status company dan status site itu.
+
+## User database dan Vault
+
+| Node | Runtime (pool, Flyway, pindah data) | Provisioner (CREATE DATABASE) |
+| --- | --- | --- |
+| node database utama | `<app.database.vault.role>` | `db-provisioner` |
+| node lain | `<app.database.vault.role>-<node>` | `db-provisioner-<node>` |
+
+Role runtime dibuat satu per aplikasi per node. Role provisioner dibuat satu per node dan dipakai bersama semua
+aplikasi di node itu. Database baru dibuat dengan pemilik user runtime node itu. Password static role dirotasi Vault,
+dan pool memakai password baru tanpa restart (`spring-common-vault-db`).
+
+Di profil `local` satu user `app.database.local` dipakai untuk semua node, sekaligus sebagai provisioner.
+
+## Kode status error
+
+`TenantDatabaseException` membawa status HTTP:
+
+| Status | Arti |
+| --- | --- |
+| 400 | payload tidak lengkap atau tidak valid (`database.key`, `database.name`, host, port, `mode`) |
+| 403 | kunci provisioning salah atau API provisioning mati |
+| 404 | tenant atau database tidak terdaftar di registry |
+| 409 | tenant belum punya database, pindah lain sedang berjalan, atau tenant sedang maintenance |
+| 422 | engine database tidak cocok dengan aplikasi |
+| 423 | tenant tidak aktif (SUSPENDED) saat membuka database |
+| 501 | fitur tidak disediakan aplikasi (hook tidak di-override) |
+| 503 | tenant sedang maintenance (pindah database) |
+
+Aplikasi sebaiknya memetakan 423 dan 503 ke respons 403 miliknya sendiri (`SUBSCRIPTION_SUSPENDED`, `TENANT_MOVING`),
+supaya klien hanya melihat satu bentuk error.
+
+## Checklist aplikasi baru
+
+1. Tambah dependency dan hapus library database lama (routing sendiri, registry lokal, `spring.datasource.*`).
+2. `application.yaml`: hanya `app.database.engine` dan `app.database.vault.role`; `app.database.local` hanya di profil
+   `local`.
+3. Registry: database utama aplikasi ditandai `is_main`, dan semua tenant lama sudah ada di `reg_tenant`.
+4. Vault: role runtime `<role>[-<node>]`, role `db-provisioner[-<node>]`, dan `app.provisioning.key` di KV.
+5. Implementasikan `TenantSchema`, `TenantSeeder`, dan `TenantDataMover`, lengkap dengan unit test.
+6. Filter request: isi `TenantContext`, tolak `SUSPENDED`, `READ_ONLY` (tulis), dan sedang pindah (semua method).
+7. Job dan listener: lewati tenant yang sedang pindah.
+8. oniv-account: URL provisioning aplikasi = `<base>/api/internal/provisioning`.
+9. Consul: hapus key database lama.
+
+## Batasan yang diketahui
+
+- Tenant yang sedang dibuat hanya disimpan di cache sampai oniv-account menulis registry. Bila aplikasi restart di
+  antara keduanya, panggilan ulang bisa membuat data ganda atau dijawab 409.
+- `require()` belum menyelesaikan oniv id milik site.
+- `purge` (hapus database setelah 90 hari) belum diseragamkan dan menjawab 501.
+- Satu pindah DB pada satu waktu per instance; catatan pindah ada di `oniv_tenant_move` database utama.
