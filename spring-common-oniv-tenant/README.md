@@ -361,6 +361,9 @@ Di profil `local` satu user `app.database.local` dipakai untuk semua node, sekal
 
 ## Company dan site central (`OnivManaged`)
 
+`OnivManaged` ada di artefak tanpa dependensi `com.onevour.core:spring-common-oniv-central` (ikut lewat library ini).
+Aplikasi tanpa routing tenant (admin DRC, SDS dashboard) memakai artefak itu saja, supaya aturan dan pesannya sama.
+
 Company dan site hanya dibuat, dihapus dan diganti namanya di admin Oniv Account; aplikasi menerimanya lewat
 provisioning. Aturan yang sama di semua aplikasi:
 

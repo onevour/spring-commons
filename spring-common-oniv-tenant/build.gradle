@@ -59,6 +59,8 @@ dependencies {
     // satu mekanisme database tenant aplikasi integrasi oniv: registry + Vault
     api project(':spring-common-oniv-registry')
     api project(':spring-common-vault-db')
+    // aturan company / site central, juga dipakai sendiri oleh aplikasi tanpa routing tenant
+    api project(':spring-common-oniv-central')
     // disediakan service (Spring Boot 2.7 web + jdbc + HikariCP)
     compileOnly "org.springframework.boot:spring-boot-autoconfigure"
     compileOnly "org.springframework:spring-jdbc"
