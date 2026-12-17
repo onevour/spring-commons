@@ -196,6 +196,7 @@ public class ProvisioningController {
         else log.warn("provisioning ditolak {}: {}", e.getStatus(), e.getMessage());
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("code", e.getStatus());
+        if (e instanceof NotSupportedException) body.put("error", NotSupportedException.ERROR);
         body.put("message", e.getMessage());
         return ResponseEntity.status(e.getStatus()).body(body);
     }

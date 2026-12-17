@@ -202,7 +202,7 @@ tetap berjalan. Banyak tenant bisa berada di satu database, jadi sebaiknya migra
 ### TenantSeeder
 
 Isi data bisnis tenant. Semua method wajib idempoten, karena oniv-account mengulang job yang gagal. Fitur yang tidak
-di-override menjawab 501.
+di-override menjawab 404 dengan `"error": "NOT_IMPLEMENTED"`.
 
 | Method | Dipanggil oleh | Catatan |
 | --- | --- | --- |
@@ -250,7 +250,7 @@ public class CsaTenantDataMover implements TenantDataMover {
 | `beforeCopy(source, target, tables)` | cek tambahan sebelum baris pertama ditulis (mis. ERP menyebut username yang sudah dipakai company lain) |
 | `TenantTables.columns / withColumns / foreignParents / order` | bantuan mencari tabel dari skema dan mengurutkan induk dulu |
 
-Tanpa bean ini, pindah DB menjawab 501.
+Tanpa bean ini, pindah DB menjawab 404 NOT_IMPLEMENTED.
 
 ## Provisioning API
 
@@ -277,7 +277,7 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | POST | `/tenants/{id}/resume` | 204 |
 | POST | `/tenants/{id}/move` | 202; pindah berjalan di latar |
 | POST | `/tenants/{id}/placement/evict` | 204; baca ulang tenant dari registry |
-| POST | `/tenants/{id}/purge` | 501; hapus database setelah 90 hari belum diseragamkan |
+| POST | `/tenants/{id}/purge` | 404 NOT_IMPLEMENTED; hapus database setelah 90 hari belum diseragamkan |
 | POST | `/tenants/{id}/sites` | 200 `{site_id, login_url}` |
 | PUT | `/tenants/{id}/sites/{siteId}` | 204 |
 | POST | `/tenants/{id}/sites/{siteId}/suspend` | 204 |
@@ -359,6 +359,20 @@ dan pool memakai password baru tanpa restart (`spring-common-vault-db`).
 
 Di profil `local` satu user `app.database.local` dipakai untuk semua node, sekaligus sebagai provisioner.
 
+## Company dan site central (`OnivManaged`)
+
+Company dan site hanya dibuat, dihapus dan diganti namanya di admin Oniv Account; aplikasi menerimanya lewat
+provisioning. Aturan yang sama di semua aplikasi:
+
+- Layanan CRUD company / site aplikasi menolak tambah dan hapus, dan menolak nama (serta company induk site) yang
+  berbeda: `OnivManaged.changed(requested, stored)` (null, beda huruf besar atau spasi tepi = tidak berubah) dengan
+  pesan `OnivManaged.createMessage / deleteMessage / changedMessage` dan kode `OnivManaged.CODE` (`ONIV_MANAGED`),
+  lewat exception 403 milik aplikasi. Pengaturan lain (alamat, akun, nomor seri) tetap di aplikasi.
+- UPDATE_SITE: `TenantSeeder.updateSite` bawaan merapikan `site_name` dan `name` (nama perusahaan) lalu memanggil
+  `renameSite(ds, tenant, siteId, siteName, companyName)`; aplikasi hanya menulis ke tabelnya, memotong ke panjang
+  kolom dengan `OnivManaged.name(value, max)` dan tidak menulis bila sama. Aplikasi yang tidak menyimpan nama
+  company / site tidak meng-override apa pun: jawaban 404 NOT_IMPLEMENTED, oniv-account melewatinya.
+
 ## Kode status error
 
 `TenantDatabaseException` membawa status HTTP:
@@ -367,11 +381,10 @@ Di profil `local` satu user `app.database.local` dipakai untuk semua node, sekal
 | --- | --- |
 | 400 | payload tidak lengkap atau tidak valid (`database.key`, `database.name`, host, port, `mode`) |
 | 403 | kunci provisioning salah atau API provisioning mati |
-| 404 | tenant atau database tidak terdaftar di registry |
+| 404 | tenant atau database tidak terdaftar di registry; dengan `"error": "NOT_IMPLEMENTED"`: fitur tidak disediakan aplikasi (hook tidak di-override) |
 | 409 | tenant belum punya database, pindah lain sedang berjalan, atau tenant sedang maintenance |
 | 422 | engine database tidak cocok dengan aplikasi |
 | 423 | tenant tidak aktif (SUSPENDED) saat membuka database |
-| 501 | fitur tidak disediakan aplikasi (hook tidak di-override) |
 | 503 | tenant sedang maintenance (pindah database) |
 
 Aplikasi sebaiknya memetakan 423 dan 503 ke respons 403 miliknya sendiri (`SUBSCRIPTION_SUSPENDED`, `TENANT_MOVING`),
@@ -395,7 +408,7 @@ supaya klien hanya melihat satu bentuk error.
 - Tenant yang sedang dibuat hanya disimpan di cache sampai oniv-account menulis registry. Bila aplikasi restart di
   antara keduanya, panggilan ulang bisa membuat data ganda atau dijawab 409.
 - `require()` belum menyelesaikan oniv id milik site.
-- `purge` (hapus database setelah 90 hari) belum diseragamkan dan menjawab 501.
+- `purge` (hapus database setelah 90 hari) belum diseragamkan dan menjawab 404 NOT_IMPLEMENTED.
 - Satu pindah DB pada satu waktu per instance; catatan pindah ada di `oniv_tenant_move` database utama.
 - Selama batch PostgreSQL berjalan pada tabel ber-trigger, `ALTER TABLE ... DISABLE TRIGGER` mengunci tabel itu sebentar
   (satu batch) untuk tenant lain di database yang sama. User runtime harus pemilik tabel.

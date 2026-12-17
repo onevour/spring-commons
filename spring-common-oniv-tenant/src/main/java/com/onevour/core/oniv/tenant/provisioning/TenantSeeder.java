@@ -1,5 +1,6 @@
 package com.onevour.core.oniv.tenant.provisioning;
 
+import com.onevour.core.oniv.tenant.central.OnivManaged;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteRequest;
@@ -64,8 +65,26 @@ public interface TenantSeeder {
         throw new NotSupportedException("sites");
     }
 
+    /**
+     * UPDATE_SITE dari oniv-account. Bawaan: nama site dan nama perusahaan (company dan site hanya diganti namanya di
+     * admin Oniv Account) dirapikan lalu diserahkan ke {@link #renameSite}; tanpa nama tidak ada yang dipanggil.
+     * Aplikasi yang juga memakai data lain (mis. zona waktu) menimpa method ini dan tetap memanggil renameSite.
+     */
     default void updateSite(DataSource dataSource, RoutedTenant tenant, String siteId, ProvisionSiteRequest request) {
-        throw new NotSupportedException("sites");
+        if (request == null) return;
+        String siteName = OnivManaged.name(request.getSiteName(), Integer.MAX_VALUE);
+        String companyName = OnivManaged.name(request.getName(), Integer.MAX_VALUE);
+        if (siteName == null && companyName == null) return;
+        renameSite(dataSource, tenant, siteId, siteName, companyName);
+    }
+
+    /**
+     * Tulis nama dari oniv ke tabel aplikasi; null = tidak diubah. Aplikasi memotong ke panjang kolomnya
+     * ({@link OnivManaged#name}) dan sebaiknya tidak menulis bila nama sama. Bawaan: 404 NOT_IMPLEMENTED
+     * (aplikasi yang tidak menyimpan nama company / site), oniv-account melewatinya.
+     */
+    default void renameSite(DataSource dataSource, RoutedTenant tenant, String siteId, String siteName, String companyName) {
+        throw new NotSupportedException("rename site");
     }
 
     default void siteStatus(DataSource dataSource, RoutedTenant tenant, String siteId, String status, String reason) {

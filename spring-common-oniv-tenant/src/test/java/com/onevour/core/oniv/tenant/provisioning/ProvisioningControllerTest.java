@@ -59,15 +59,19 @@ class ProvisioningControllerTest {
     }
 
     @Test
-    void shouldAnswer501WhenAppDoesNotSupportFeature() throws Exception {
+    void shouldAnswer404NotImplementedWhenAppDoesNotSupportFeature() throws Exception {
         // Arrange
         doThrow(new NotSupportedException("users")).when(service).userActive("4-A", "acc-1", false);
 
         // Act + Assert
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/users/acc-1/deactivate").header(ProvisioningKeyGuard.HEADER, KEY))
-                .andExpect(status().isNotImplemented());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value(404))
+                .andExpect(jsonPath("$.error").value(NotSupportedException.ERROR))
+                .andExpect(jsonPath("$.message").value("users not implemented di aplikasi ini"));
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/purge").header(ProvisioningKeyGuard.HEADER, KEY))
-                .andExpect(status().isNotImplemented());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value(NotSupportedException.ERROR));
     }
 
     @Test
