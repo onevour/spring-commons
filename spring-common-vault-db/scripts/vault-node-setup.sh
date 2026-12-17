@@ -83,6 +83,9 @@ END \$\$;
 ALTER ROLE $prov CREATEDB;
 GRANT $owner TO $app;
 GRANT $owner TO $prov;
+-- spring-common-oniv-tenant membuat database tenant dengan OWNER user runtime; PostgreSQL 16 mensyaratkan
+-- provisioner boleh SET ROLE ke user itu ("must be able to SET ROLE")
+GRANT $app TO $prov;
 SQL
 }
 
@@ -179,7 +182,7 @@ main() {
                 log "static role $r: $(V read -format=json "database/static-roles/$r" >/dev/null 2>&1 && echo 'ada, ditulis ulang' || echo 'belum ada, dibuat')"
             done
             case "$PLUGIN" in
-                postgresql*) log "grant: $app dan $prov anggota $OWNER_ROLE, $prov CREATEDB" ;;
+                postgresql*) log "grant: $app dan $prov anggota $OWNER_ROLE, $prov anggota $app + CREATEDB" ;;
                 *) log "grant: $app ALL, $prov CREATE pada $DB_PATTERNS" ;;
             esac
             if [ -n "${POLICY:-}" ]; then
