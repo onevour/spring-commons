@@ -24,6 +24,13 @@ public final class OnivManaged {
         return !a.equalsIgnoreCase(b);
     }
 
+    /** nilai bukan teks (mis. status aktif, id company induk berupa angka): null = tidak diubah, selain itu harus sama persis */
+    public static boolean changed(Object requested, Object stored) {
+        if (requested == null) return false;
+        if (requested instanceof String && (stored == null || stored instanceof String)) return changed((String) requested, (String) stored);
+        return !requested.equals(stored);
+    }
+
     /** mis. "Nama site diubah di admin Oniv Account" */
     public static String changedMessage(String label) {
         return label + " diubah di " + WHERE;

@@ -16,6 +16,14 @@ class OnivManagedTest {
     }
 
     @Test
+    void shouldCompareOtherValuesExactly() {
+        assertThat(OnivManaged.changed((Object) null, Boolean.TRUE)).isFalse();
+        assertThat(OnivManaged.changed(Boolean.TRUE, Boolean.TRUE)).isFalse();
+        assertThat(OnivManaged.changed(Boolean.FALSE, Boolean.TRUE)).isTrue();
+        assertThat(OnivManaged.changed((Object) " sanitas ", "SANITAS")).isFalse();
+    }
+
+    @Test
     void shouldBuildTheSameMessagesForEveryApp() {
         assertThat(OnivManaged.changedMessage("Nama site")).isEqualTo("Nama site diubah di admin Oniv Account");
         assertThat(OnivManaged.createMessage("Site")).isEqualTo("Site baru dibuat di admin Oniv Account");
