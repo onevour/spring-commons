@@ -86,12 +86,12 @@ public class OnivTenantAutoConfiguration {
 
     /** pool database utama (tabel global aplikasi) */
     @Bean(destroyMethod = "close")
-    public HikariDataSource mainDataSource(MainDatabase main, NodeCatalog catalog) {
+    public HikariDataSource mainDataSource(MainDatabase main, NodeCatalog catalog, TenantDatabaseProperties properties) {
         HikariDataSource pool = new HikariDataSource();
         pool.setPoolName("main");
         pool.setDriverClassName(main.getPlacement().getEngine().getDialect().driverClassName());
         pool.setJdbcUrl(main.jdbcUrl());
-        pool.setConnectionInitSql(main.getPlacement().getEngine().getDialect().sessionInitSql());
+        pool.setConnectionInitSql(TenantPools.sessionInitSql(main.getPlacement().getEngine(), properties.getSessionInitSql()));
         pool.setMaximumPoolSize(TenantPools.MAX_POOL);
         pool.setConnectionTimeout(TenantPools.CONNECT.toMillis());
         catalog.bind(main.getPlacement().getNodeKey(), pool);
@@ -99,8 +99,10 @@ public class OnivTenantAutoConfiguration {
     }
 
     @Bean(destroyMethod = "close")
-    public TenantPools tenantPools(NodeCatalog catalog) {
-        return new TenantPools(catalog);
+    public TenantPools tenantPools(NodeCatalog catalog, TenantDatabaseProperties properties) {
+        TenantPools pools = new TenantPools(catalog);
+        pools.setAppSessionSql(properties.getSessionInitSql());
+        return pools;
     }
 
     @Bean

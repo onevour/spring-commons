@@ -29,8 +29,22 @@ public class TenantPools implements AutoCloseable {
     /** pool yang sedang dipakai pindah DB: tidak ditutup {@link #retain} walau belum ada tenant di sana */
     private final Set<String> pinned = ConcurrentHashMap.newKeySet();
 
+    /** SQL aplikasi setelah SQL dialek di setiap koneksi baru (app.database.session-init-sql); null = tidak ada */
+    private String appSessionSql;
+
     public TenantPools(NodeCatalog catalog) {
         this.catalog = catalog;
+    }
+
+    public void setAppSessionSql(String appSessionSql) {
+        this.appSessionSql = appSessionSql;
+    }
+
+    /** SQL tiap koneksi baru: SQL dialek (zona sesi UTC) lalu SQL aplikasi bila ada */
+    public static String sessionInitSql(Engine engine, String appSql) {
+        String dialectSql = engine.getDialect().sessionInitSql();
+        if (appSql == null || appSql.trim().isEmpty()) return dialectSql;
+        return dialectSql + "; " + appSql.trim();
     }
 
     /** pool database tenant; dibuat saat pertama dipakai */
@@ -80,7 +94,7 @@ public class TenantPools implements AutoCloseable {
         pool.setPoolName("tenant-" + node.getKey() + "-" + database);
         pool.setDriverClassName(node.getEngine().getDialect().driverClassName());
         pool.setJdbcUrl(node.jdbcUrl(database));
-        pool.setConnectionInitSql(node.getEngine().getDialect().sessionInitSql());
+        pool.setConnectionInitSql(sessionInitSql(node.getEngine(), appSessionSql));
         pool.setMaximumPoolSize(MAX_POOL);
         pool.setMinimumIdle(1);
         pool.setIdleTimeout(IDLE.toMillis());

@@ -25,6 +25,13 @@ public class TenantDatabaseProperties {
      */
     private boolean migrateOnStart = true;
 
+    /**
+     * SQL aplikasi yang dijalankan setelah SQL dialek di setiap koneksi baru (pool utama dan tenant), mis. HR
+     * {@code SET app.time_zone = 'Asia/Jakarta'} untuk fungsi SQL app_now(). Kosong = hanya SQL dialek. PostgreSQL
+     * menerima beberapa perintah dipisah ';'; MariaDB butuh allowMultiQueries.
+     */
+    private String sessionInitSql;
+
     /** hanya profil local (laptop, tes); profil lain menolak start bila diisi */
     private Local local = new Local();
 
