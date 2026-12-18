@@ -13,7 +13,10 @@ import java.util.Optional;
  */
 public class JdbcMoveStore implements MoveStore {
 
-    static final String DDL = "CREATE TABLE IF NOT EXISTS oniv_tenant_move ("
+    /** nama tabel; bukan data tenant, jadi {@link TenantTables#columns} tidak pernah menyebutnya */
+    public static final String TABLE = "oniv_tenant_move";
+
+    static final String DDL = "CREATE TABLE IF NOT EXISTS " + TABLE + " ("
             + "tenant_key VARCHAR(128) NOT NULL PRIMARY KEY, stage VARCHAR(16) NOT NULL, "
             + "engine VARCHAR(16) NOT NULL, source_node VARCHAR(64) NOT NULL, source_database VARCHAR(64) NOT NULL, "
             + "source_host VARCHAR(253) NOT NULL, source_port INT NOT NULL, source_tier VARCHAR(16) NOT NULL, "

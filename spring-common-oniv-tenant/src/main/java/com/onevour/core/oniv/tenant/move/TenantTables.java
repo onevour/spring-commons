@@ -18,15 +18,24 @@ import java.util.TreeSet;
 /** Bantuan untuk {@link TenantDataMover#tables}: cari tabel dari skema dan urutkan induk dulu. Sama untuk semua engine. */
 public final class TenantTables {
 
+    /**
+     * tabel milik library di database utama (catatan pindah DB): bukan data tenant, tidak pernah dipindah, dan aplikasi
+     * tidak perlu menyebutnya di aturan pindahnya sendiri
+     */
+    public static final Set<String> LIBRARY_TABLES = Set.of(JdbcMoveStore.TABLE);
+
     private TenantTables() {
     }
 
-    /** semua tabel dasar database [connection] beserta kolomnya (huruf kecil), urut nama */
+    /** semua tabel dasar database [connection] beserta kolomnya (huruf kecil), urut nama, tanpa {@link #LIBRARY_TABLES} */
     public static Map<String, Set<String>> columns(Connection connection) throws SQLException {
         DatabaseMetaData meta = connection.getMetaData();
         Map<String, Set<String>> tables = new TreeMap<>();
         try (ResultSet rows = meta.getTables(connection.getCatalog(), connection.getSchema(), "%", new String[]{"TABLE"})) {
-            while (rows.next()) tables.put(rows.getString("TABLE_NAME"), new HashSet<>());
+            while (rows.next()) {
+                String name = rows.getString("TABLE_NAME");
+                if (!LIBRARY_TABLES.contains(name.toLowerCase(Locale.ROOT))) tables.put(name, new HashSet<>());
+            }
         }
         try (ResultSet rows = meta.getColumns(connection.getCatalog(), connection.getSchema(), "%", "%")) {
             while (rows.next()) {
