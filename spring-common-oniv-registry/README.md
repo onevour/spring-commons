@@ -8,7 +8,7 @@ user / password tetap dari Vault aplikasi.
 ## Pemakaian
 
 ```groovy
-implementation "com.github.onevour.spring-commons:spring-common-oniv-registry:2.0.9"
+implementation "com.github.onevour.spring-commons:spring-common-oniv-registry:2.1.0"
 ```
 
 ```yaml

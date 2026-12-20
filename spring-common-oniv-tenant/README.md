@@ -280,6 +280,8 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | POST | `/tenants/{id}/purge` | 404 NOT_IMPLEMENTED; hapus database setelah 90 hari belum diseragamkan |
 | POST | `/tenants/{id}/sites` | 200 `{site_id, login_url}` |
 | PUT | `/tenants/{id}/sites/{siteId}` | 204 |
+| PUT | `/tenants/{id}/sites/{siteId}/modules` | 204 (`siteModules`, langganan per site) |
+| PUT | `/tenants/{id}/sites/{siteId}/limits` | 204 (`siteLimits`) |
 | POST | `/tenants/{id}/sites/{siteId}/suspend` | 204 |
 | POST | `/tenants/{id}/sites/{siteId}/resume` | 204 |
 | POST | `/tenants/{id}/users` | 200 `{user_id}` |
@@ -415,3 +417,12 @@ supaya klien hanya melihat satu bentuk error.
 - Satu pindah DB pada satu waktu per instance; catatan pindah ada di `oniv_tenant_move` database utama.
 - Selama batch PostgreSQL berjalan pada tabel ber-trigger, `ALTER TABLE ... DISABLE TRIGGER` mengunci tabel itu sebentar
   (satu batch) untuk tenant lain di database yang sama. User runtime harus pemilik tabel.
+
+
+## Langganan per site (2.3.0)
+
+Setiap site punya langganan sendiri di oniv. Modul / limit company (`PUT /tenants/{id}/modules`, `/limits`) =
+gabungan semua site; modul / limit satu site lewat `PUT /tenants/{id}/sites/{siteId}/modules` dan `/limits` (hook
+`TenantSeeder.siteModules` / `siteLimits`, default tidak melakukan apa-apa). oniv juga menulis `modules` / `limits`
+ke atribut site registry (`RegistrySite.attributes`, registry V6); tenant site ("TENANT-SITE", termasuk site utama)
+memakai atribut company yang ditimpa atribut site per kunci.

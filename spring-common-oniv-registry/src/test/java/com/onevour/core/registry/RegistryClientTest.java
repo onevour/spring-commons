@@ -193,4 +193,25 @@ class RegistryClientTest {
         // Assert
         assertThat(thrown).isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    void shouldCarrySiteAttributesWhenReadingAndSavingSites() {
+        // Arrange: langganan per site, site punya modul dan limit sendiri
+        response = "{\"code\":200,\"message\":\"success\",\"result\":[{\"oniv_tenant_id\":\"01S\",\"site_id\":\"S001\","
+                + "\"site_code\":\"S001\",\"main\":false,\"status\":\"ACTIVE\","
+                + "\"attributes\":{\"modules\":[\"HR_PAYROLL\"],\"limits\":{\"max_users\":10}}}]}";
+
+        // Act
+        List<com.onevour.core.registry.model.RegistrySite> sites = client.sites("4");
+        com.onevour.core.registry.model.RegistrySiteRequest request = new com.onevour.core.registry.model.RegistrySiteRequest();
+        request.setOnivTenantId("01S");
+        request.setAttributes(java.util.Map.of("modules", List.of("HR_PAYROLL")));
+        response = "{\"code\":200,\"message\":\"success\",\"result\":{\"oniv_tenant_id\":\"01S\",\"site_id\":\"S001\"}}";
+        client.saveSite("4", "S001", request);
+
+        // Assert
+        assertThat(sites).hasSize(1);
+        assertThat(sites.get(0).getAttributes()).containsEntry("modules", List.of("HR_PAYROLL"));
+        assertThat(bodies.get(1)).contains("\"attributes\":{\"modules\":[\"HR_PAYROLL\"]}");
+    }
 }

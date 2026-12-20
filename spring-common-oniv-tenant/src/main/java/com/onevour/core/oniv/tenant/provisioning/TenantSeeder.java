@@ -44,12 +44,24 @@ public interface TenantSeeder {
      */
     ProvisionTenantResult seed(DataSource dataSource, RoutedTenant tenant, ProvisionTenantRequest request);
 
-    /** modul aktif; daftar juga disimpan library di atribut registry "modules" */
+    /** modul aktif company = gabungan modul langganan semua site (oniv menyimpannya juga di atribut registry "modules") */
     default void modules(DataSource dataSource, RoutedTenant tenant, Set<String> modules) {
     }
 
-    /** batas paket; juga disimpan di atribut registry "limits" */
+    /** batas paket company = jumlah batas semua site (oniv menyimpannya juga di atribut registry "limits") */
     default void limits(DataSource dataSource, RoutedTenant tenant, Map<String, Object> limits) {
+    }
+
+    /**
+     * modul aktif satu site (langganan per site), daftar lengkap. {@code siteId} = site_id balikan addSite / seed. oniv
+     * juga menyimpannya di atribut site registry "modules"; aplikasi yang tidak menyimpan modul per site cukup membaca
+     * atribut itu lewat tenant site.
+     */
+    default void siteModules(DataSource dataSource, RoutedTenant tenant, String siteId, Set<String> modules) {
+    }
+
+    /** batas paket satu site (max_users, max_sites, max_employees; null = tanpa batas), juga di atribut site "limits" */
+    default void siteLimits(DataSource dataSource, RoutedTenant tenant, String siteId, Map<String, Object> limits) {
     }
 
     /** CID / SID dari oniv; balikan site_id aplikasi */

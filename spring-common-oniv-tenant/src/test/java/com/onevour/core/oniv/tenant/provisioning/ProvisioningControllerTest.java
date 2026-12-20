@@ -111,4 +111,17 @@ class ProvisioningControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.site_id").value("JTS0011"));
     }
+
+    @Test
+    void shouldPassSiteModulesAndLimitsToService() throws Exception {
+        // Act + Assert
+        mvc.perform(put("/api/internal/provisioning/tenants/4/sites/S001/modules").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"modules\":[\"HR_PAYROLL\"]}"))
+                .andExpect(status().isNoContent());
+        mvc.perform(put("/api/internal/provisioning/tenants/4/sites/S001/limits").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"max_users\":10,\"max_sites\":null}"))
+                .andExpect(status().isNoContent());
+        verify(service).siteModules("4", "S001", java.util.Collections.singleton("HR_PAYROLL"));
+        verify(service).siteLimits(eq("4"), eq("S001"), org.mockito.ArgumentMatchers.argThat(m -> Integer.valueOf(10).equals(m.get("max_users"))));
+    }
 }

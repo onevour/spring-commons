@@ -1,5 +1,7 @@
 package com.onevour.core.registry.model;
 
+import java.util.Map;
+
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
@@ -19,4 +21,7 @@ public class RegistrySiteRequest {
     private String status;
 
     private String suspendReason;
+
+    /** atribut site (modules, limits, time_zone); null = tidak diubah */
+    private Map<String, Object> attributes;
 }

@@ -145,6 +145,37 @@ class TenantRoutingTest {
         assertThat(routing.sites(routing.require("12"))).extracting(RoutedTenant::getTenantKey).containsExactly("12-HO", "12-BDG");
     }
 
+    @Test
+    void shouldGiveEachSiteItsOwnModulesAndLimitsOverCompanyAttributes() {
+        // Arrange: langganan per site; company = gabungan, site S001 dan site utama HO punya atribut sendiri
+        RegistryTenant company = tenant("12", "ACTIVE", "n1", "hr_12");
+        company.setSiteId("HO");
+        Map<String, Object> companyAttributes = new java.util.LinkedHashMap<>();
+        companyAttributes.put("modules", Arrays.asList("HR_ATTENDANCE", "HR_PAYROLL"));
+        companyAttributes.put("time_zone", "Asia/Jakarta");
+        company.setAttributes(companyAttributes);
+        when(cache.find("12")).thenReturn(Optional.of(company));
+        when(cache.find("12-HO")).thenReturn(Optional.empty());
+        when(cache.find("12-S001")).thenReturn(Optional.empty());
+        RegistrySite head = site("HO", "ACTIVE");
+        head.setAttributes(java.util.Collections.singletonMap("modules", Arrays.asList("HR_ATTENDANCE")));
+        RegistrySite branch = site("S001", "ACTIVE");
+        branch.setAttributes(java.util.Collections.singletonMap("modules", Arrays.asList("HR_PAYROLL")));
+        when(client.sites("12")).thenReturn(Arrays.asList(head, branch));
+
+        // Act
+        RoutedTenant ho = routing.require("12-HO");
+        RoutedTenant s001 = routing.require("12-S001");
+
+        // Assert
+        assertThat(ho.getTenant().getAttributes()).containsEntry("modules", Arrays.asList("HR_ATTENDANCE"))
+                .containsEntry("time_zone", "Asia/Jakarta");
+        assertThat(s001.getTenant().getAttributes()).containsEntry("modules", Arrays.asList("HR_PAYROLL"))
+                .containsEntry("time_zone", "Asia/Jakarta");
+        assertThat(routing.require("12").getTenant().getAttributes())
+                .containsEntry("modules", Arrays.asList("HR_ATTENDANCE", "HR_PAYROLL"));
+    }
+
     private static RegistrySite site(String siteId, String status) {
         RegistrySite site = new RegistrySite();
         site.setSiteId(siteId);

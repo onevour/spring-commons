@@ -1,5 +1,7 @@
 package com.onevour.core.registry.model;
 
+import java.util.Map;
+
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -23,4 +25,7 @@ public class RegistrySite {
     private String status;
 
     private String suspendReason;
+
+    /** modul / limit / zona waktu site sendiri (langganan per site); kosong = ikut atribut tenant */
+    private Map<String, Object> attributes;
 }

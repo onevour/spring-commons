@@ -62,7 +62,7 @@ class SiteTenants {
         entries.remove(tenantKey);
     }
 
-    /** tenant site: salinan tenant company dengan kunci site, site_id, dan status paling ketat */
+    /** tenant site: salinan tenant company dengan kunci site, site_id, status paling ketat, dan atribut site */
     static RegistryTenant of(RegistryTenant parent, RegistrySite site, String key) {
         RegistryTenant tenant = new RegistryTenant();
         tenant.setApplicationCode(parent.getApplicationCode());
@@ -77,11 +77,21 @@ class SiteTenants {
         boolean siteStricter = rank(site.getStatus()) > rank(parent.getStatus());
         tenant.setStatus(siteStricter ? site.getStatus() : parent.getStatus());
         tenant.setSuspendReason(siteStricter ? site.getSuspendReason() : parent.getSuspendReason());
-        tenant.setAttributes(parent.getAttributes() == null ? new LinkedHashMap<>() : new LinkedHashMap<>(parent.getAttributes()));
+        tenant.setAttributes(attributes(parent, site));
         tenant.setDatabase(parent.getDatabase());
         tenant.setMove(parent.getMove());
         tenant.setModifiedDate(parent.getModifiedDate());
         return tenant;
+    }
+
+    /**
+     * atribut tenant site: atribut company, ditimpa atribut site sendiri per kunci (langganan per site: modules, limits,
+     * time_zone site). Site tanpa atribut = atribut company.
+     */
+    static Map<String, Object> attributes(RegistryTenant parent, RegistrySite site) {
+        Map<String, Object> out = parent.getAttributes() == null ? new LinkedHashMap<>() : new LinkedHashMap<>(parent.getAttributes());
+        if (site.getAttributes() != null) out.putAll(site.getAttributes());
+        return out;
     }
 
     private static int rank(String status) {

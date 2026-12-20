@@ -148,6 +148,24 @@ public class ProvisioningController {
         return ResponseEntity.noContent().build();
     }
 
+    @PutMapping("/tenants/{id}/sites/{siteId}/modules")
+    public ResponseEntity<Void> siteModules(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                            @PathVariable("id") String id, @PathVariable("siteId") String siteId,
+                                            @RequestBody ProvisionModulesRequest request) {
+        guard.check(key);
+        service.siteModules(id, siteId, request.getModules());
+        return ResponseEntity.noContent().build();
+    }
+
+    @PutMapping("/tenants/{id}/sites/{siteId}/limits")
+    public ResponseEntity<Void> siteLimits(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                           @PathVariable("id") String id, @PathVariable("siteId") String siteId,
+                                           @RequestBody Map<String, Object> limits) {
+        guard.check(key);
+        service.siteLimits(id, siteId, limits);
+        return ResponseEntity.noContent().build();
+    }
+
     @PostMapping("/tenants/{id}/sites/{siteId}/suspend")
     public ResponseEntity<Void> suspendSite(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
                                             @PathVariable("id") String id, @PathVariable("siteId") String siteId,

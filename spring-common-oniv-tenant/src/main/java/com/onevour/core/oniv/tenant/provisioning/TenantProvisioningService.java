@@ -103,6 +103,18 @@ public class TenantProvisioningService {
         within(tenant, () -> seeder.limits(routing.dataSource(tenant), tenant, limits == null ? Collections.emptyMap() : limits));
     }
 
+    public void siteModules(String id, String siteId, Set<String> modules) {
+        RoutedTenant tenant = writable(require(id));
+        within(tenant, () -> seeder.siteModules(routing.dataSource(tenant), tenant, siteId,
+                modules == null ? Collections.emptySet() : modules));
+    }
+
+    public void siteLimits(String id, String siteId, Map<String, Object> limits) {
+        RoutedTenant tenant = writable(require(id));
+        within(tenant, () -> seeder.siteLimits(routing.dataSource(tenant), tenant, siteId,
+                limits == null ? Collections.emptyMap() : limits));
+    }
+
     public String codes(String id, ProvisionCodesRequest request) {
         RoutedTenant tenant = writable(require(id));
         return TenantContext.call(tenant.getTenantKey(), () -> seeder.codes(routing.dataSource(tenant), tenant, request));

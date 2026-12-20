@@ -70,11 +70,28 @@ public class TenantRouting {
         return result;
     }
 
-    private static RegistrySite mainSite(RegistryTenant parent) {
+    /**
+     * site utama tenant: status tenant, dengan atribut site utama bila oniv mendaftarkannya di registry (langganan per
+     * site: modul / limit site utama bisa berbeda dari gabungan company)
+     */
+    private RegistrySite mainSite(RegistryTenant parent) {
         RegistrySite main = new RegistrySite();
         main.setSiteId(parent.getSiteId());
         main.setStatus(parent.getStatus());
+        for (RegistrySite site : registeredSites(parent.getTenantKey())) {
+            if (parent.getSiteId().equalsIgnoreCase(site.getSiteId())) main.setAttributes(site.getAttributes());
+        }
         return main;
+    }
+
+    /** site registry; registry tidak terbaca dan belum ada daftar = tanpa site tambahan (tenant company tetap jalan) */
+    private List<RegistrySite> registeredSites(String tenantKey) {
+        try {
+            return sites.of(tenantKey);
+        } catch (RuntimeException e) {
+            log.warn("site tenant {} tidak terbaca: {}", tenantKey, e.getMessage());
+            return java.util.Collections.emptyList();
+        }
     }
 
     private Optional<RegistryTenant> siteTenant(String key) {
