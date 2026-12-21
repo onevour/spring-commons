@@ -11,6 +11,11 @@ import com.onevour.core.oniv.tenant.provisioning.ProvisioningPath;
 import com.onevour.core.oniv.tenant.provisioning.TenantDatabaseCreator;
 import com.onevour.core.oniv.tenant.provisioning.TenantProvisioningService;
 import com.onevour.core.oniv.tenant.provisioning.TenantPurgeService;
+import com.onevour.core.oniv.tenant.provisioning.FilePurgeQueue;
+import com.onevour.core.oniv.tenant.provisioning.FilePurgeWorker;
+import com.onevour.core.oniv.tenant.provisioning.TenantFileStore;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import com.onevour.core.oniv.tenant.provisioning.TenantSchema;
 import com.onevour.core.oniv.tenant.provisioning.TenantSeeder;
 import com.onevour.core.registry.RegistryAutoConfiguration;
@@ -167,11 +172,43 @@ public class OnivTenantAutoConfiguration {
         @Bean
         public TenantPurgeService tenantPurgeService(TenantRouting routing, TenantPools pools, TenantDatabaseCreator creator,
                                                      ObjectProvider<TenantDataMover> mover, TenantSeeder seeder,
-                                                     TenantDatabaseProperties properties) {
+                                                     TenantDatabaseProperties properties,
+                                                     ObjectProvider<FilePurgeQueue> files) {
             TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
             });
             TenantRows rows = new TenantRows(properties.getEngine().getDialect(), dataMover);
-            return new TenantPurgeService(routing, pools, creator, rows, seeder, Clock.systemUTC());
+            return new TenantPurgeService(routing, pools, creator, rows, seeder, Clock.systemUTC(), files.getIfAvailable());
+        }
+    }
+
+    /**
+     * antrean hapus file tenant setelah purge: aktif bila aplikasi menyediakan {@link TenantFileStore}. Worker berjalan
+     * tiap 30 detik di thread sendiri; aman di banyak instance (FOR UPDATE SKIP LOCKED).
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnWebApplication
+    @ConditionalOnBean({TenantSchema.class, TenantSeeder.class, TenantFileStore.class})
+    public static class FilePurge {
+
+        @Bean
+        public FilePurgeQueue tenantFilePurgeQueue(HikariDataSource mainDataSource) {
+            return new FilePurgeQueue(mainDataSource);
+        }
+
+        @Bean
+        public FilePurgeWorker tenantFilePurgeWorker(FilePurgeQueue tenantFilePurgeQueue, TenantFileStore store) {
+            return new FilePurgeWorker(tenantFilePurgeQueue, store, Clock.systemUTC());
+        }
+
+        @Bean(destroyMethod = "shutdownNow")
+        public ScheduledExecutorService tenantFilePurgeScheduler(FilePurgeWorker tenantFilePurgeWorker) {
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "tenant-file-purge");
+                thread.setDaemon(true);
+                return thread;
+            });
+            scheduler.scheduleWithFixedDelay(tenantFilePurgeWorker, 30, 30, TimeUnit.SECONDS);
+            return scheduler;
         }
 
         /**

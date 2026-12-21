@@ -17,6 +17,7 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
@@ -51,15 +52,23 @@ public class TenantPurgeService {
     private final TenantRows rows;
     private final TenantSeeder seeder;
     private final Clock clock;
+    /** antrean hapus file; null = aplikasi tidak punya TenantFileStore (purge dengan file ditolak) */
+    private final FilePurgeQueue files;
 
     public TenantPurgeService(TenantRouting routing, TenantPools pools, TenantDatabaseCreator creator, TenantRows rows,
                               TenantSeeder seeder, Clock clock) {
+        this(routing, pools, creator, rows, seeder, clock, null);
+    }
+
+    public TenantPurgeService(TenantRouting routing, TenantPools pools, TenantDatabaseCreator creator, TenantRows rows,
+                              TenantSeeder seeder, Clock clock, FilePurgeQueue files) {
         this.routing = routing;
         this.pools = pools;
         this.creator = creator;
         this.rows = rows;
         this.seeder = seeder;
         this.clock = clock;
+        this.files = files;
     }
 
     /**
@@ -78,21 +87,22 @@ public class TenantPurgeService {
         Optional<RoutedTenant> found = routing.evict(tenantKey).filter(t -> tenantKey.equals(t.getTenantKey()));
         if (!found.isPresent()) {
             log.info("purge {}: tenant tidak terdaftar, dianggap sudah dihapus", tenantKey);
-            return result(tenantKey, ProvisionPurgeResult.ALREADY_PURGED, null, null, started);
+            return already(tenantKey, null, started);
         }
         RoutedTenant tenant = found.get();
         requirePurgeable(tenant, onivTenantId.trim());
         DatabasePlacement placement = tenant.getPlacement();
         if (placement == null) {
-            return result(tenantKey, ProvisionPurgeResult.ALREADY_PURGED, null, null, started);
+            return already(tenantKey, null, started);
         }
         boolean own = ownsDatabase(tenant);
         if (own && !creator.exists(placement)) {
             log.info("purge {}: database {} sudah tidak ada", tenantKey, placement.poolKey());
             seeder.purged(tenant);
-            return result(tenantKey, ProvisionPurgeResult.ALREADY_PURGED, ProvisionPurgeResult.DROP_DATABASE, null, started);
+            return already(tenantKey, ProvisionPurgeResult.DROP_DATABASE, started);
         }
         DataSource dataSource = routing.dataSource(tenant);
+        int queued = holdFiles(tenantKey, TenantContext.call(tenantKey, () -> seeder.purgeFiles(dataSource, tenant)));
         Runnable afterRows = TenantContext.call(tenantKey, () -> seeder.beforePurge(dataSource, tenant));
         Map<String, Long> deleted = rows.purge(dataSource, tenant);
         String mode = ProvisionPurgeResult.DELETE_ROWS;
@@ -101,12 +111,42 @@ public class TenantPurgeService {
             creator.drop(placement);
             mode = ProvisionPurgeResult.DROP_DATABASE;
         }
+        // ** file baru boleh dihapus worker setelah baris tenant pasti terhapus
+        if (files != null) files.release(tenantKey, clock.millis());
         if (afterRows != null) afterRows.run();
         seeder.purged(tenant);
         ProvisionPurgeResult result = result(tenantKey, ProvisionPurgeResult.PURGED, mode, deleted, started);
-        log.info("tenant {} dihapus permanen ({}): {} baris, alasan {}", tenantKey, mode, result.getRows(),
-                request.getReason());
+        result.setFilesQueued(queued);
+        result.setFilesPending(pending(tenantKey));
+        log.info("tenant {} dihapus permanen ({}): {} baris, {} file masuk antrean hapus, alasan {}", tenantKey, mode,
+                result.getRows(), queued, request.getReason());
         return result;
+    }
+
+    /**
+     * simpan file tenant di antrean sebelum baris dihapus (WAITING). Ada file tanpa TenantFileStore = 501, sebelum ada
+     * yang terhapus: file tidak boleh tertinggal tanpa pemilik.
+     */
+    private int holdFiles(String tenantKey, List<TenantFile> found) {
+        if (found == null || found.isEmpty()) return 0;
+        if (files == null) {
+            throw new TenantDatabaseException(501, "tenant " + tenantKey + " punya " + found.size()
+                    + " file di luar database, tetapi aplikasi belum menyediakan TenantFileStore");
+        }
+        files.hold(tenantKey, found, clock.millis());
+        return found.size();
+    }
+
+    // ** diulang setelah purge yang terputus sesudah baris terhapus: file WAITING tetap dilepas ke worker
+    private ProvisionPurgeResult already(String tenantKey, String mode, long started) {
+        if (files != null) files.release(tenantKey, clock.millis());
+        ProvisionPurgeResult result = result(tenantKey, ProvisionPurgeResult.ALREADY_PURGED, mode, null, started);
+        result.setFilesPending(pending(tenantKey));
+        return result;
+    }
+
+    private long pending(String tenantKey) {
+        return files == null ? 0 : files.pending(tenantKey);
     }
 
     private void requirePurgeable(RoutedTenant tenant, String onivTenantId) {

@@ -11,6 +11,8 @@ import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserResult;
 
 import javax.sql.DataSource;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -74,8 +76,18 @@ public interface TenantSeeder {
     }
 
     /**
-     * dipanggil sebelum baris tenant dihapus permanen (purge), database tenant masih utuh: kumpulkan hal di luar database
-     * yang ikut dihapus (mis. key object storage lampiran / gambar). Runnable balikan dijalankan setelah semua baris
+     * File tenant di luar database (lampiran, foto, dokumen di object storage) yang ikut dihapus saat purge. Dipanggil
+     * di dalam TenantContext sebelum baris dihapus, selagi data masih utuh; hanya file tenant ini. Library menyimpannya di
+     * antrean database utama, lalu worker menghapusnya lewat {@link TenantFileStore} aplikasi secara async (purge tidak
+     * menunggu). Ada file tetapi aplikasi tidak menyediakan bean TenantFileStore = purge ditolak sebelum menghapus.
+     */
+    default List<TenantFile> purgeFiles(DataSource dataSource, RoutedTenant tenant) {
+        return Collections.emptyList();
+    }
+
+    /**
+     * dipanggil sebelum baris tenant dihapus permanen (purge), database tenant masih utuh. Untuk file object storage
+     * pakai {@link #purgeFiles} (antrean async), bukan hook ini: Runnable dijalankan di dalam request purge. Runnable balikan dijalankan setelah semua baris
      * terhapus (dan database khusus tenant dihapus); null = tidak ada. Gagal di sini = purge dibatalkan sebelum ada
      * baris yang terhapus.
      */

@@ -71,6 +71,65 @@ class TenantPurgeServiceTest {
     }
 
     @Test
+    void shouldQueueTenantFilesBeforeRowsAndReleaseThemAfterRowsAreDeleted() {
+        // Arrange: antrean file (aplikasi punya TenantFileStore)
+        FilePurgeQueue queue = mock(FilePurgeQueue.class);
+        TenantPurgeService withFiles = new TenantPurgeService(routing, pools, creator, rows, seeder,
+                Clock.fixed(Instant.parse("2026-12-21T10:00:00Z"), ZoneOffset.UTC), queue);
+        RoutedTenant tenant = tenant("S001", "SUSPENDED", "2026-12-21", Tier.SHARED);
+        registered(tenant);
+        java.util.List<TenantFile> files = Arrays.asList(new TenantFile("s3", "photo/S001/a.jpg"), new TenantFile("s3", "doc/S001/b.pdf"));
+        when(seeder.purgeFiles(dataSource, tenant)).thenReturn(files);
+        when(rows.purge(dataSource, tenant)).thenReturn(Collections.singletonMap("employee", 2L));
+        when(queue.pending("S001")).thenReturn(2L);
+
+        // Act
+        ProvisionPurgeResult result = withFiles.purge("S001", request(ONIV));
+
+        // Assert: WAITING dulu, baris dihapus, baru dilepas ke worker (purge tidak menunggu file terhapus)
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(queue, rows);
+        order.verify(queue).hold(org.mockito.ArgumentMatchers.eq("S001"), org.mockito.ArgumentMatchers.eq(files),
+                org.mockito.ArgumentMatchers.anyLong());
+        order.verify(rows).purge(dataSource, tenant);
+        order.verify(queue).release(org.mockito.ArgumentMatchers.eq("S001"), org.mockito.ArgumentMatchers.anyLong());
+        assertThat(result.getFilesQueued()).isEqualTo(2);
+        assertThat(result.getFilesPending()).isEqualTo(2);
+    }
+
+    @Test
+    void shouldRefusePurgeBeforeDeletingRowsWhenTenantHasFilesButAppHasNoFileStore() {
+        // Arrange: service tanpa antrean file
+        RoutedTenant tenant = tenant("S001", "SUSPENDED", "2026-12-21", Tier.SHARED);
+        registered(tenant);
+        when(seeder.purgeFiles(dataSource, tenant)).thenReturn(Collections.singletonList(new TenantFile("s3", "photo/a.jpg")));
+
+        // Act
+        Throwable refused = catchThrowable(() -> service.purge("S001", request(ONIV)));
+
+        // Assert
+        assertThat(((TenantDatabaseException) refused).getStatus()).isEqualTo(501);
+        verify(rows, never()).purge(any(), any());
+    }
+
+    @Test
+    void shouldReleaseWaitingFilesAndReportPendingWhenPurgeIsRepeated() {
+        // Arrange: purge sebelumnya terputus setelah baris terhapus; tenant sudah tidak terdaftar
+        FilePurgeQueue queue = mock(FilePurgeQueue.class);
+        TenantPurgeService withFiles = new TenantPurgeService(routing, pools, creator, rows, seeder,
+                Clock.fixed(Instant.parse("2026-12-21T10:00:00Z"), ZoneOffset.UTC), queue);
+        when(routing.evict("S001")).thenReturn(Optional.empty());
+        when(queue.pending("S001")).thenReturn(5L);
+
+        // Act
+        ProvisionPurgeResult result = withFiles.purge("S001", request(ONIV));
+
+        // Assert
+        assertThat(result.getStatus()).isEqualTo(ProvisionPurgeResult.ALREADY_PURGED);
+        assertThat(result.getFilesPending()).isEqualTo(5);
+        verify(queue).release(org.mockito.ArgumentMatchers.eq("S001"), org.mockito.ArgumentMatchers.anyLong());
+    }
+
+    @Test
     void shouldDropOwnDatabaseAfterRowsWhenTierIsDedicated() {
         // Arrange
         RoutedTenant tenant = tenant("E009", "SUSPENDED", "2026-12-20", Tier.DEDICATED);

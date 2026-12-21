@@ -450,8 +450,34 @@ Cara hapus:
 | `SHARED` | baris tenant dihapus per tabel (`TenantDataMover.tables(.., PURGE)`, anak dulu); database tetap |
 | `DEDICATED` / `ISOLATED` | baris dihapus, pool ditutup, lalu database dihapus (`DatabaseDialect.dropDatabase`, PostgreSQL `WITH (FORCE)`) dengan user provisioner node, hanya bila tidak ada tenant lain (selain site tenant itu) di database yang sama |
 
-Sebelum baris dihapus, `TenantSeeder.beforePurge(dataSource, tenant)` dipanggil selagi data masih utuh (mis. kumpulkan
-key object storage); Runnable balikannya dijalankan setelah baris terhapus. Setelah itu `TenantSeeder.purged(tenant)` dipanggil untuk membersihkan hal di luar database (file, cache, push). Aman
+File di luar database (foto, lampiran, dokumen di object storage) dihapus **async** lewat antrean, lihat "Hapus file
+tenant (2.4.1)". `TenantSeeder.beforePurge` (2.4.0) masih ada tetapi Runnable-nya berjalan di dalam request purge; jangan
+dipakai untuk file. Setelah baris terhapus `TenantSeeder.purged(tenant)` dipanggil (cache, push). Aman
 diulang: tenant yang sudah tidak terdaftar, atau database khususnya sudah tidak ada, dijawab `ALREADY_PURGED`. Aplikasi
 yang `TenantDataMover`-nya tidak mendukung `PURGE` menjawab 404 NOT_IMPLEMENTED. Registry dilepas oniv setelah purge
 sukses (`DELETE` tenant registry).
+
+## Hapus file tenant (2.4.1)
+
+Menghapus banyak objek storage lambat, jadi purge tidak menunggunya. Aplikasi hanya:
+
+1. mengembalikan file tenant dari `TenantSeeder.purgeFiles(dataSource, tenant)`: `List<TenantFile>` (`store` = nama
+   storage versi aplikasi, mis. `s3`; `key` = kunci objek, maks. 1024). Dipanggil di dalam TenantContext sebelum baris
+   dihapus; hanya file tenant itu;
+2. menyediakan satu bean `TenantFileStore` (`delete(TenantFile)`): objek yang sudah tidak ada = selesai, gagal lain =
+   lempar exception.
+
+Library:
+
+| Langkah | Isi |
+| --- | --- |
+| sebelum hapus baris | file disimpan di tabel `oniv_tenant_file_purge` database utama sebagai `WAITING` (tidak digandakan bila purge diulang) |
+| setelah baris terhapus | file tenant itu `PENDING`; jawaban purge membawa `files_queued` dan `files_pending` |
+| worker (tiap 30 detik) | klaim 100 per batch dengan `SELECT .. FOR UPDATE SKIP LOCKED` (aman di banyak instance), `TenantFileStore.delete`, lalu `DONE` |
+| gagal | diulang dengan jeda 30 dtk x 2^(n-1), maks. 1 jam; setelah 10 percobaan `FAILED` dengan `last_error` |
+| instance mati | `RUNNING` lebih dari 10 menit dikembalikan ke `PENDING` |
+
+Tenant punya file tetapi aplikasi tidak punya `TenantFileStore` = purge `501` sebelum ada yang terhapus. Purge yang gagal
+di tengah meninggalkan `WAITING` yang tidak pernah dihapus worker; purge ulang (termasuk jawaban `ALREADY_PURGED`)
+melepasnya. Worker mencatat jumlah per status di log bila berubah. DDL sama untuk PostgreSQL dan MariaDB 10.6+.
+

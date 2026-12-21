@@ -25,4 +25,8 @@ public class ProvisionPurgeResult {
     private Map<String, Long> tables = new LinkedHashMap<>();
     private long rows;
     private long durationMs;
+    /** file di luar database yang dimasukkan ke antrean hapus purge ini (dihapus worker, async) */
+    private int filesQueued;
+    /** file tenant yang belum selesai dihapus worker saat jawaban dibuat */
+    private long filesPending;
 }

@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'com.onevour.core'
-version = '2.4.0'
+version = '2.4.1'
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -79,6 +79,9 @@ dependencies {
     testImplementation "org.springframework.vault:spring-vault-core"
     testImplementation "com.fasterxml.jackson.core:jackson-databind"
     testImplementation "com.h2database:h2"
+    // FilePurgeQueueIT: SKIP LOCKED di PostgreSQL / MariaDB sungguhan (URL lewat env, tanpa env = dilewati)
+    testRuntimeOnly "org.postgresql:postgresql"
+    testRuntimeOnly "org.mariadb.jdbc:mariadb-java-client"
     testCompileOnly 'org.projectlombok:lombok'
     testAnnotationProcessor 'org.projectlombok:lombok'
 }
