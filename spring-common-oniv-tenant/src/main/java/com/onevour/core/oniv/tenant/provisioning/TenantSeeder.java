@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Hook aplikasi: isi data bisnis tenant. Satu-satunya tempat kode provisioning yang boleh beda antar aplikasi. Semua
@@ -80,7 +81,20 @@ public interface TenantSeeder {
      * di dalam TenantContext sebelum baris dihapus, selagi data masih utuh; hanya file tenant ini. Library menyimpannya di
      * antrean database utama, lalu worker menghapusnya lewat {@link TenantFileStore} aplikasi secara async (purge tidak
      * menunggu). Ada file tetapi aplikasi tidak menyediakan bean TenantFileStore = purge ditolak sebelum menghapus.
+     * <p>
+     * File dialirkan ke {@code sink} satu per satu (library menyimpan per 1.000); baca kolom file dengan cursor
+     * ({@link com.onevour.core.oniv.tenant.move.TenantCursor}), jangan dikumpulkan di list.
      */
+    default void purgeFiles(DataSource dataSource, RoutedTenant tenant, Consumer<TenantFile> sink) {
+        for (TenantFile file : purgeFiles(dataSource, tenant)) sink.accept(file);
+    }
+
+    /**
+     * versi lama {@link #purgeFiles(DataSource, RoutedTenant, Consumer)}: seluruh daftar dimuat ke memori, berisiko OOM
+     * untuk tenant dengan jutaan file. Override versi Consumer dan baca baris lewat {@link
+     * com.onevour.core.oniv.tenant.move.TenantCursor} (cursor database, bukan list).
+     */
+    @Deprecated
     default List<TenantFile> purgeFiles(DataSource dataSource, RoutedTenant tenant) {
         return Collections.emptyList();
     }

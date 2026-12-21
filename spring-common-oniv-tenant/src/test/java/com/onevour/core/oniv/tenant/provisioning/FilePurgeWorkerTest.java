@@ -51,6 +51,44 @@ class FilePurgeWorkerTest {
     }
 
     @Test
+    void shouldCopyFileIntoArchiveBeforeDeletingIt() throws Exception {
+        // Arrange: purge prod, file harus masuk arsip dulu
+        com.onevour.core.oniv.tenant.archive.TenantArchiver archiver = mock(com.onevour.core.oniv.tenant.archive.TenantArchiver.class);
+        FilePurgeWorker archiving = new FilePurgeWorker(queue, store, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC), archiver);
+        java.io.ByteArrayOutputStream copy = new java.io.ByteArrayOutputStream();
+        when(queue.claim(FilePurgeWorker.BATCH, NOW)).thenReturn(
+                Collections.singletonList(new FilePurgeQueue.Claimed("1", "S001", photo, 0, "S001-20261221T100000Z")),
+                Collections.emptyList());
+        when(store.open(photo)).thenReturn(new java.io.ByteArrayInputStream("foto".getBytes()));
+        when(archiver.fileOutput("S001-20261221T100000Z", photo)).thenReturn(copy);
+
+        // Act
+        archiving.drain();
+
+        // Assert
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(archiver, store, queue);
+        order.verify(archiver).fileArchived("S001-20261221T100000Z");
+        order.verify(store).delete(photo);
+        order.verify(queue).done("1", 1, NOW);
+        assertThat(copy.toString()).isEqualTo("foto");
+    }
+
+    @Test
+    void shouldKeepFileWhenItMustBeArchivedButArchiveIsOff() throws Exception {
+        // Arrange: antrean menandai arsip, instance ini tanpa arsip
+        when(queue.claim(FilePurgeWorker.BATCH, NOW)).thenReturn(
+                Collections.singletonList(new FilePurgeQueue.Claimed("1", "S001", photo, 0, "S001-20261221T100000Z")),
+                Collections.emptyList());
+
+        // Act
+        worker.drain();
+
+        // Assert
+        verify(store, never()).delete(photo);
+        verify(queue).retry(eq("1"), eq(1), org.mockito.ArgumentMatchers.contains("arsip tidak aktif"), anyLong(), eq(NOW));
+    }
+
+    @Test
     void shouldMarkFailedWithLastErrorAfterMaxAttempts() throws Exception {
         // Arrange: percobaan terakhir
         when(queue.claim(FilePurgeWorker.BATCH, NOW)).thenReturn(

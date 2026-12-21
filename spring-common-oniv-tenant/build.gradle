@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'com.onevour.core'
-version = '2.4.1'
+version = '2.5.0'
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -88,4 +88,19 @@ dependencies {
 
 tasks.named('test') {
     useJUnitPlatform()
+    exclude '**/LargeTenantIT*'
+}
+
+// tenant ~5 juta baris di PostgreSQL / MariaDB sungguhan dengan heap 256 MB: arsip, salin, dan purge wajib streaming.
+// LARGE_TENANT_IT_PG_URL / LARGE_TENANT_IT_MARIADB_URL (tanpa env = dilewati), LARGE_TENANT_ROWS (baku 5.000.000)
+tasks.register('largeTenantTest', Test) {
+    useJUnitPlatform()
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    include '**/LargeTenantIT*'
+    maxHeapSize = '256m'
+    jvmArgs '-XX:+HeapDumpOnOutOfMemoryError'
+    testLogging {
+        showStandardStreams = true
+    }
 }

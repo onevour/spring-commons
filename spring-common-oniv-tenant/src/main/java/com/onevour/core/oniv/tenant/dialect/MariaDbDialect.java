@@ -68,4 +68,35 @@ public class MariaDbDialect implements DatabaseDialect {
     public List<String> afterMove() {
         return Collections.singletonList("SET FOREIGN_KEY_CHECKS = 1");
     }
+
+    @Override
+    public String deleteBatch(String quotedTable, String where) {
+        String filter = where == null ? "" : " WHERE " + where;
+        return "DELETE FROM " + quotedTable + filter + " LIMIT ?";
+    }
+
+    // ** MariaDB tidak punya setelan per transaksi: setelan sesi, dikembalikan resetBatchTimeouts
+    @Override
+    public List<String> batchTimeouts(java.time.Duration statement, java.time.Duration lock) {
+        return java.util.Arrays.asList("SET SESSION max_statement_time = " + statement.toMillis() / 1000.0,
+                "SET SESSION innodb_lock_wait_timeout = " + Math.max(1, lock.getSeconds()));
+    }
+
+    @Override
+    public List<String> resetBatchTimeouts() {
+        return java.util.Arrays.asList("SET SESSION max_statement_time = DEFAULT", "SET SESSION innodb_lock_wait_timeout = DEFAULT");
+    }
+
+    @Override
+    public long databaseBytes(java.sql.Connection connection) throws java.sql.SQLException {
+        return PostgresDialect.single(connection, "SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.TABLES "
+                + "WHERE table_schema = DATABASE()", null)[0];
+    }
+
+    // ** TABLE_ROWS InnoDB = perkiraan, cukup untuk ukuran
+    @Override
+    public long[] tableStats(java.sql.Connection connection, String table) throws java.sql.SQLException {
+        return PostgresDialect.single(connection, "SELECT COALESCE(data_length + index_length, 0), COALESCE(table_rows, 0) "
+                + "FROM information_schema.TABLES WHERE table_schema = DATABASE() AND table_name = ?", table);
+    }
 }

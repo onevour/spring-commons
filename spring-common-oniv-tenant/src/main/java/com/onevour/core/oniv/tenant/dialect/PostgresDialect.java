@@ -107,4 +107,48 @@ public class PostgresDialect implements DatabaseDialect {
             }
         }
     }
+
+    // ** PostgreSQL tidak punya DELETE .. LIMIT: batasi lewat ctid (tidak butuh primary key)
+    @Override
+    public String deleteBatch(String quotedTable, String where) {
+        String filter = where == null ? "" : " WHERE " + where;
+        return "DELETE FROM " + quotedTable + " WHERE ctid = ANY (ARRAY(SELECT ctid FROM " + quotedTable + filter + " LIMIT ?))";
+    }
+
+    // ** SET LOCAL: hanya untuk transaksi batch ini, hilang saat commit
+    @Override
+    public List<String> batchTimeouts(java.time.Duration statement, java.time.Duration lock) {
+        return java.util.Arrays.asList("SET LOCAL statement_timeout = " + statement.toMillis(),
+                "SET LOCAL lock_timeout = " + lock.toMillis());
+    }
+
+    // ** tanpa cast, driver mengirim varchar dan PostgreSQL menolak varchar ke kolom integer / timestamp / json
+    @Override
+    public void bindText(java.sql.PreparedStatement statement, int index, String value) throws java.sql.SQLException {
+        statement.setObject(index, value, java.sql.Types.OTHER);
+    }
+
+    @Override
+    public long databaseBytes(java.sql.Connection connection) throws java.sql.SQLException {
+        return single(connection, "SELECT pg_database_size(current_database())", null)[0];
+    }
+
+    @Override
+    public long[] tableStats(java.sql.Connection connection, String table) throws java.sql.SQLException {
+        return single(connection, "SELECT pg_total_relation_size(c.oid), GREATEST(c.reltuples, 0)::bigint FROM pg_class c "
+                + "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = ?", table);
+    }
+
+    static long[] single(java.sql.Connection connection, String sql, String table) throws java.sql.SQLException {
+        try (java.sql.PreparedStatement statement = connection.prepareStatement(sql)) {
+            if (table != null) statement.setString(1, table);
+            try (java.sql.ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) return null;
+                int columns = rows.getMetaData().getColumnCount();
+                long[] values = new long[columns];
+                for (int i = 0; i < columns; i++) values[i] = rows.getLong(i + 1);
+                return values;
+            }
+        }
+    }
 }

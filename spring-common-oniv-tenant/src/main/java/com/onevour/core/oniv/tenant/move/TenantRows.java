@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -100,7 +101,9 @@ public class TenantRows {
      */
     public long remove(DataSource dataSource, RoutedTenant tenant) {
         long total = 0;
-        for (long rows : delete(dataSource, tenant, MovePurpose.REMOVE).values()) total += rows;
+        for (long rows : delete(dataSource, tenant, MovePurpose.REMOVE, DeleteProgress.NONE, DeleteThrottle.standard()).values()) {
+            total += rows;
+        }
         return total;
     }
 
@@ -111,10 +114,22 @@ public class TenantRows {
      * @return jumlah baris terhapus per tabel, urut hapus
      */
     public Map<String, Long> purge(DataSource dataSource, RoutedTenant tenant) {
-        return delete(dataSource, tenant, MovePurpose.PURGE);
+        return purge(dataSource, tenant, DeleteProgress.NONE, DeleteThrottle.standard());
     }
 
-    private Map<String, Long> delete(DataSource dataSource, RoutedTenant tenant, MovePurpose purpose) {
+    /**
+     * hapus permanen bertahap: per tabel (anak dulu) per batch {@link DeleteThrottle#batch()} baris, satu transaksi pendek
+     * per batch dengan batas waktu statement / kunci; tabel yang {@link DeleteProgress#done} dilewati (lanjut setelah
+     * restart)
+     *
+     * @return baris terhapus per tabel pada panggilan ini, urut hapus
+     */
+    public Map<String, Long> purge(DataSource dataSource, RoutedTenant tenant, DeleteProgress progress, DeleteThrottle throttle) {
+        return delete(dataSource, tenant, MovePurpose.PURGE, progress, throttle);
+    }
+
+    private Map<String, Long> delete(DataSource dataSource, RoutedTenant tenant, MovePurpose purpose, DeleteProgress progress,
+                                     DeleteThrottle throttle) {
         String key = tenant.getTenantKey();
         try (Connection connection = dataSource.getConnection()) {
             boolean auto = connection.getAutoCommit();
@@ -128,7 +143,8 @@ public class TenantRows {
                 Map<String, Long> deleted = new LinkedHashMap<>();
                 long total = 0;
                 for (TenantTable table : tables) {
-                    long rows = delete(connection, table);
+                    if (progress.done(table.getName())) continue;
+                    long rows = delete(connection, table, progress, throttle);
                     deleted.merge(table.getName(), rows, Long::sum);
                     total += rows;
                 }
@@ -138,6 +154,7 @@ public class TenantRows {
                 rollback(connection);
                 throw e;
             } finally {
+                execute(connection, dialect.resetBatchTimeouts());
                 execute(connection, dialect.afterMove());
                 connection.setAutoCommit(auto);
             }
@@ -234,7 +251,7 @@ public class TenantRows {
         Collections.reverse(reversed);
         for (TenantTable table : reversed) {
             try {
-                delete(to, table);
+                delete(to, table, DeleteProgress.NONE, DeleteThrottle.standard());
             } catch (SQLException | RuntimeException e) {
                 rollback(to);
                 log.error("salinan tenant {} di tabel {} tertinggal di database tujuan: {}", key, table.getName(), e.getMessage());
@@ -242,15 +259,50 @@ public class TenantRows {
         }
     }
 
-    private long delete(Connection connection, TenantTable table) throws SQLException {
-        mover.prepare(connection);
-        long deleted;
-        try (PreparedStatement delete = bind(connection, "DELETE FROM " + dialect.quote(table.getName()) + where(table),
-                table.getParams())) {
-            deleted = delete.executeUpdate();
+    // ** satu tabel per batch: transaksi pendek supaya WAL / binlog, replika, dan kunci tidak menumpuk untuk tenant besar
+    private long delete(Connection connection, TenantTable table, DeleteProgress progress, DeleteThrottle throttle)
+            throws SQLException {
+        String sql = dialect.deleteBatch(dialect.quote(table.getName()), table.getWhere());
+        long total = 0;
+        while (true) {
+            int limit = throttle.batch();
+            long started = System.nanoTime();
+            int deleted;
+            try {
+                mover.prepare(connection);
+                execute(connection, dialect.batchTimeouts(DeleteThrottle.STATEMENT_TIMEOUT, DeleteThrottle.LOCK_TIMEOUT));
+                List<Object> params = new ArrayList<>(table.getParams());
+                params.add(limit);
+                try (PreparedStatement delete = bind(connection, sql, params)) {
+                    deleted = delete.executeUpdate();
+                }
+                connection.commit();
+            } catch (SQLException e) {
+                rollback(connection);
+                if (timedOut(e) && throttle.shrink()) {
+                    log.warn("hapus tabel {} melewati batas waktu pada batch {} baris, diperkecil", table.getName(), limit);
+                    continue;
+                }
+                throw e;
+            }
+            total += deleted;
+            boolean finished = deleted < limit;
+            progress.deleted(table.getName(), deleted, finished);
+            if (finished) return total;
+            try {
+                throttle.after(Duration.ofNanos(System.nanoTime() - started));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("hapus tabel " + table.getName() + " dihentikan", e);
+            }
         }
-        connection.commit();
-        return deleted;
+    }
+
+    /** batas waktu statement / tunggu kunci: PostgreSQL 57014 / 55P03, MariaDB 1969 / 1205 */
+    static boolean timedOut(SQLException e) {
+        if (e instanceof java.sql.SQLTimeoutException) return true;
+        String state = e.getSQLState();
+        return "57014".equals(state) || "55P03".equals(state) || e.getErrorCode() == 1969 || e.getErrorCode() == 1205;
     }
 
     private long count(Connection connection, TenantTable table) throws SQLException {
@@ -283,12 +335,12 @@ public class TenantRows {
         return "INSERT INTO " + dialect.quote(table) + " (" + names + ") VALUES (" + marks + ")";
     }
 
-    private static String where(TenantTable table) {
+    static String where(TenantTable table) {
         return table.getWhere() == null ? "" : " WHERE " + table.getWhere();
     }
 
     /** parameter berurutan; Collection diikat sebagai array varchar koneksi itu */
-    private static PreparedStatement bind(Connection connection, String sql, List<Object> params) throws SQLException {
+    static PreparedStatement bind(Connection connection, String sql, List<Object> params) throws SQLException {
         PreparedStatement statement = connection.prepareStatement(sql);
         try {
             for (int i = 0; i < params.size(); i++) {

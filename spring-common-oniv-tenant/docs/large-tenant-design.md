@@ -195,7 +195,30 @@ Rancangan:
 
 Retensi oniv tetap 90 hari tunggu + 30 hari arsip setelah purge.
 
-## 6. Rollout
+## 6. Aman dari OOM (aturan wajib, dites 2.5.0)
+
+Tenant besar tidak boleh dimuat ke memori aplikasi. Aturan ini berlaku untuk library dan semua aplikasi:
+
+1. **File purge di-stream.** Aplikasi meng-override `purgeFiles(DataSource, RoutedTenant, Consumer<TenantFile>)` dan
+   mengirim satu file per baris ke sink; library menyimpan ke antrean per 1.000 (`FileSink`). Versi yang
+   mengembalikan `List` deprecated dan hanya tersisa untuk aplikasi lama. Tidak ada `List` / `Set` berisi semua file;
+   aturan "nama dipakai tenant lain" ditulis di SQL (`NOT EXISTS`), bukan di memori.
+2. **Setiap baca besar memakai cursor sungguhan** (`TenantCursor.forEach`): PostgreSQL autocommit off + fetchSize
+   1.000, MariaDB fetchSize streaming. Hasil langsung ditulis ke tujuan (gzip terenkripsi untuk arsip, `INSERT` batch
+   untuk salin), tidak dikumpulkan dulu. Arsip membaca per 10.000 baris berurutan PK (keyset), atau satu cursor bila
+   tabel tanpa PK.
+3. **Hapus per batch** (500–5.000 baris, commit per batch), jadi undo log / WAL per transaksi kecil.
+4. **Dites di heap kecil.** `largeTenantTest` menjalankan 5 juta baris tenant A + tenant B aktif dengan `-Xmx256m`
+   (arsip, salin, purge). Hasil 2026-12-21:
+
+| | PostgreSQL 16 | MariaDB 10.6 |
+|---|---|---|
+| arsip 5 juta baris | 21 dtk | 52 dtk |
+| salin 5 juta baris | 68 dtk | 52 dtk |
+| purge (1.003 batch) | 113 dtk, batch terlama 1,5 dtk | 166 dtk, batch terlama 0,5 dtk |
+| p95 query tenant B sebelum / selama purge | 1 / 1 ms | 5 / 8 ms |
+
+## 7. Rollout
 
 | Versi library | Isi |
 | --- | --- |
@@ -222,7 +245,7 @@ Test:
   ukur lag replika dan pertumbuhan WAL / binlog;
 - pulihkan arsip end-to-end di dev (purge → pulihkan → jumlah baris dan file sama).
 
-## 7. Pertanyaan untuk Zul (dengan rekomendasi)
+## 8. Pertanyaan untuk Zul (dengan rekomendasi)
 
 1. **Ambang tenant besar?** Rekomendasi: peringatan 10 GB, wajib DEDICATED 20 GB atau 20 juta baris di satu tabel.
 2. **oniv memindah otomatis atau hanya memperingatkan?** Rekomendasi: memperingatkan; staff menjadwalkan pindah

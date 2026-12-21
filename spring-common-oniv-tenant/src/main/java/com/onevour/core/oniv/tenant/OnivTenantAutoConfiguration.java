@@ -14,6 +14,18 @@ import com.onevour.core.oniv.tenant.provisioning.TenantPurgeService;
 import com.onevour.core.oniv.tenant.provisioning.FilePurgeQueue;
 import com.onevour.core.oniv.tenant.provisioning.FilePurgeWorker;
 import com.onevour.core.oniv.tenant.provisioning.TenantFileStore;
+import com.onevour.core.oniv.tenant.provisioning.PurgeStore;
+import com.onevour.core.oniv.tenant.provisioning.TenantSizeService;
+import com.onevour.core.oniv.tenant.provisioning.TenantArchiveRestoreService;
+import com.onevour.core.oniv.tenant.archive.ArchiveExpiry;
+import com.onevour.core.oniv.tenant.archive.ArchiveKeys;
+import com.onevour.core.oniv.tenant.archive.ArchiveStore;
+import com.onevour.core.oniv.tenant.archive.LocalArchiveStorage;
+import com.onevour.core.oniv.tenant.archive.TenantArchiveStorage;
+import com.onevour.core.oniv.tenant.archive.TenantArchiver;
+import com.onevour.core.oniv.tenant.archive.VaultTransitArchiveKeys;
+import com.onevour.core.oniv.tenant.move.TenantTables;
+import com.onevour.core.oniv.tenant.move.MovePurpose;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import com.onevour.core.oniv.tenant.provisioning.TenantSchema;
@@ -168,16 +180,129 @@ public class OnivTenantAutoConfiguration {
                     duration -> Thread.sleep(duration.toMillis()), Clock.systemUTC());
         }
 
-        /** hapus permanen tenant yang dicabut oniv; tabel dari TenantDataMover (PURGE), tanpa hook = 501 */
+        @Bean
+        public PurgeStore tenantPurgeStore(HikariDataSource mainDataSource) {
+            return new PurgeStore(mainDataSource);
+        }
+
+        @Bean(destroyMethod = "shutdownNow")
+        public ExecutorService tenantPurgeExecutor() {
+            return Executors.newFixedThreadPool(2, runnable -> {
+                Thread thread = new Thread(runnable, "tenant-purge");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+
+        /**
+         * hapus permanen tenant yang dicabut oniv (job async, per batch, bisa dilanjutkan); tabel dari TenantDataMover
+         * (PURGE), tanpa hook = 501. Prod (profil prod, atau onevour.tenant.purge.archive.required=true): tanpa arsip
+         * aktif = 409 ARCHIVE_REQUIRED.
+         */
         @Bean
         public TenantPurgeService tenantPurgeService(TenantRouting routing, TenantPools pools, TenantDatabaseCreator creator,
                                                      ObjectProvider<TenantDataMover> mover, TenantSeeder seeder,
                                                      TenantDatabaseProperties properties,
-                                                     ObjectProvider<FilePurgeQueue> files) {
+                                                     ObjectProvider<FilePurgeQueue> files, PurgeStore tenantPurgeStore,
+                                                     ExecutorService tenantPurgeExecutor,
+                                                     ObjectProvider<TenantArchiver> archiver, Environment environment) {
             TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
             });
             TenantRows rows = new TenantRows(properties.getEngine().getDialect(), dataMover);
-            return new TenantPurgeService(routing, pools, creator, rows, seeder, Clock.systemUTC(), files.getIfAvailable());
+            boolean prod = environment.acceptsProfiles(Profiles.of("prod"));
+            boolean required = environment.getProperty("onevour.tenant.purge.archive.required", Boolean.class, prod);
+            if (prod && !required) log.warn("purge prod tanpa arsip diizinkan (onevour.tenant.purge.archive.required=false)");
+            return new TenantPurgeService(routing, pools, creator, rows, seeder, Clock.systemUTC(), files.getIfAvailable(),
+                    tenantPurgeStore, tenantPurgeExecutor, archiver.getIfAvailable(), required, TenantPurgeService.SYNC_WAIT);
+        }
+
+        /** job purge yang terputus (restart / instance mati) diambil lagi tiap menit */
+        @Bean(destroyMethod = "shutdownNow")
+        public ScheduledExecutorService tenantPurgeResumer(TenantPurgeService tenantPurgeService) {
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "tenant-purge-resume");
+                thread.setDaemon(true);
+                return thread;
+            });
+            scheduler.scheduleWithFixedDelay(() -> {
+                try {
+                    tenantPurgeService.resumeStale();
+                } catch (RuntimeException e) {
+                    log.warn("cek job purge terputus gagal: {}", e.getMessage());
+                }
+            }, 60, 60, TimeUnit.SECONDS);
+            return scheduler;
+        }
+
+        @Bean
+        public TenantSizeService tenantSizeService(TenantRouting routing, ObjectProvider<TenantDataMover> mover,
+                                                   TenantDatabaseProperties properties) {
+            TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
+            });
+            return new TenantSizeService(routing, properties.getEngine().getDialect(), dataMover, Clock.systemUTC());
+        }
+    }
+
+    /**
+     * arsip tenant sebelum purge (wajib di prod): aktif bila onevour.tenant.archive.enabled=true. Storage = bean
+     * {@link TenantArchiveStorage} aplikasi (bucket arsip) atau folder onevour.tenant.archive.local-dir; kunci = bean
+     * {@link ArchiveKeys} atau Vault transit (onevour.tenant.archive.transit-mount / transit-key, baku transit /
+     * oniv-archive). Arsip dihapus otomatis setelah onevour.tenant.archive.retention-days (baku 30).
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnWebApplication
+    @ConditionalOnBean({TenantSchema.class, TenantSeeder.class})
+    @ConditionalOnProperty(prefix = "onevour.tenant.archive", name = "enabled", havingValue = "true")
+    public static class Archive {
+
+        @Bean
+        public ArchiveStore tenantArchiveStore(HikariDataSource mainDataSource) {
+            return new ArchiveStore(mainDataSource);
+        }
+
+        @Bean
+        public TenantArchiver tenantArchiver(ObjectProvider<TenantDataMover> mover, TenantDatabaseProperties properties,
+                                             ObjectProvider<TenantArchiveStorage> storage, ObjectProvider<ArchiveKeys> keys,
+                                             ObjectProvider<org.springframework.vault.core.VaultOperations> vault,
+                                             ArchiveStore tenantArchiveStore, Environment environment) {
+            TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
+            });
+            String localDir = environment.getProperty("onevour.tenant.archive.local-dir");
+            TenantArchiveStorage archiveStorage = storage.getIfAvailable(() -> {
+                if (localDir == null || localDir.trim().isEmpty()) {
+                    throw new IllegalStateException("arsip tenant aktif tetapi tidak ada TenantArchiveStorage atau onevour.tenant.archive.local-dir");
+                }
+                return new LocalArchiveStorage(java.nio.file.Paths.get(localDir.trim()));
+            });
+            ArchiveKeys archiveKeys = keys.getIfAvailable(() -> {
+                org.springframework.vault.core.VaultOperations operations = vault.getIfAvailable();
+                if (operations == null) throw new IllegalStateException("arsip tenant aktif tetapi tidak ada ArchiveKeys / Vault");
+                return new VaultTransitArchiveKeys(operations, environment.getProperty("onevour.tenant.archive.transit-mount", "transit"),
+                        environment.getProperty("onevour.tenant.archive.transit-key", "oniv-archive"));
+            });
+            int days = environment.getProperty("onevour.tenant.archive.retention-days", Integer.class, 30);
+            return new TenantArchiver(properties.getEngine().getDialect(), dataMover, archiveStorage, archiveKeys, tenantArchiveStore,
+                    environment.getProperty("onevour.registry.application"), java.time.Duration.ofDays(days), Clock.systemUTC());
+        }
+
+        @Bean
+        public TenantArchiveRestoreService tenantArchiveRestoreService(TenantRouting routing, TenantArchiver tenantArchiver,
+                                                                       ObjectProvider<TenantFileStore> files) {
+            return new TenantArchiveRestoreService(routing, tenantArchiver, files.getIfAvailable());
+        }
+
+        /** arsip lewat masa simpan dihapus; dicek tiap jam */
+        @Bean(destroyMethod = "shutdownNow")
+        public ScheduledExecutorService tenantArchiveExpiry(ArchiveStore tenantArchiveStore, ObjectProvider<TenantArchiveStorage> storage,
+                                                            TenantArchiver tenantArchiver) {
+            ArchiveExpiry expiry = new ArchiveExpiry(tenantArchiveStore, tenantArchiver.getStorage(), Clock.systemUTC());
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "tenant-archive-expiry");
+                thread.setDaemon(true);
+                return thread;
+            });
+            scheduler.scheduleWithFixedDelay(expiry, 5, 60, TimeUnit.MINUTES);
+            return scheduler;
         }
     }
 
@@ -196,8 +321,9 @@ public class OnivTenantAutoConfiguration {
         }
 
         @Bean
-        public FilePurgeWorker tenantFilePurgeWorker(FilePurgeQueue tenantFilePurgeQueue, TenantFileStore store) {
-            return new FilePurgeWorker(tenantFilePurgeQueue, store, Clock.systemUTC());
+        public FilePurgeWorker tenantFilePurgeWorker(FilePurgeQueue tenantFilePurgeQueue, TenantFileStore store,
+                                                     ObjectProvider<TenantArchiver> archiver) {
+            return new FilePurgeWorker(tenantFilePurgeQueue, store, Clock.systemUTC(), archiver.getIfAvailable());
         }
 
         @Bean(destroyMethod = "shutdownNow")
@@ -217,7 +343,8 @@ public class OnivTenantAutoConfiguration {
          */
         @Bean
         public SmartInitializingSingleton tenantStartup(TenantRouting routing, TenantSchema schema, TenantMoveService moves,
-                                                        TenantDatabaseProperties properties) {
+                                                        TenantDatabaseProperties properties,
+                                                        ObjectProvider<TenantDataMover> mover) {
             return () -> {
                 if (!properties.isMigrateOnStart()) log.info("migrasi tenant saat start dimatikan (app.database.migrate-on-start=false)");
                 for (RoutedTenant tenant : properties.isMigrateOnStart() ? routing.all() : Collections.<RoutedTenant>emptyList()) {
@@ -228,6 +355,7 @@ public class OnivTenantAutoConfiguration {
                     }
                 }
                 moves.recover();
+                checkTenantIndexes(routing, mover.getIfAvailable(), properties);
             };
         }
 
@@ -235,12 +363,47 @@ public class OnivTenantAutoConfiguration {
         public ProvisioningController provisioningController(@Value("${app.provisioning.key:}") String key,
                                                              @Value("${server.servlet.context-path:}") String contextPath,
                                                              TenantProvisioningService service, TenantMoveService moves,
-                                                             TenantPurgeService purges) {
+                                                             TenantPurgeService purges,
+                                                             ObjectProvider<TenantSizeService> sizes,
+                                                             ObjectProvider<TenantArchiveRestoreService> restores) {
             if (ProvisioningPath.mappingFor(contextPath) == null) {
                 throw new IllegalStateException("server.servlet.context-path harus kosong atau /api supaya provisioning di "
                         + ProvisioningPath.URL + " (sekarang '" + contextPath + "')");
             }
-            return new ProvisioningController(new ProvisioningKeyGuard(key), service, moves, purges);
+            return new ProvisioningController(new ProvisioningKeyGuard(key), service, moves, purges, sizes.getIfAvailable(),
+                    restores.getIfAvailable());
+        }
+    }
+
+    /**
+     * tabel PURGE tanpa indeks tenant = hapus / arsip / pindah DB memindai seluruh tabel per batch: dicatat WARN saat start,
+     * satu tenant wakil per database. Aplikasi tanpa PURGE dilewati.
+     */
+    static void checkTenantIndexes(TenantRouting routing, TenantDataMover mover, TenantDatabaseProperties properties) {
+        if (mover == null) return;
+        for (RoutedTenant tenant : routing.databases().values()) {
+            try (java.sql.Connection connection = routing.dataSource(tenant).getConnection()) {
+                java.util.List<String> problems = TenantContext.call(tenant.getTenantKey(), () -> {
+                    try {
+                        boolean auto = connection.getAutoCommit();
+                        connection.setAutoCommit(false);
+                        try {
+                            mover.prepare(connection);
+                            return TenantTables.missingTenantIndex(connection, mover.tables(connection, tenant, MovePurpose.PURGE));
+                        } finally {
+                            connection.rollback();
+                            connection.setAutoCommit(auto);
+                        }
+                    } catch (java.sql.SQLException e) {
+                        throw new IllegalStateException(e.getMessage(), e);
+                    }
+                });
+                for (String problem : problems) log.warn("indeks tenant kurang (database {}): {}", tenant.getPlacement().poolKey(), problem);
+            } catch (com.onevour.core.oniv.tenant.provisioning.NotSupportedException e) {
+                return;
+            } catch (java.sql.SQLException | RuntimeException e) {
+                log.warn("cek indeks tenant {} dilewati: {}", tenant.getTenantKey(), e.getMessage());
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.TenantSizeResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.TenantStatusResult;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
@@ -46,13 +47,24 @@ public class ProvisioningController {
     private final TenantProvisioningService service;
     private final TenantMoveService moves;
     private final TenantPurgeService purges;
+    /** null = ukuran tenant tidak tersedia (501) */
+    private final TenantSizeService sizes;
+    /** null = arsip tidak aktif (pulihkan 501) */
+    private final TenantArchiveRestoreService restores;
 
     public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves,
                                   TenantPurgeService purges) {
+        this(guard, service, moves, purges, null, null);
+    }
+
+    public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves,
+                                  TenantPurgeService purges, TenantSizeService sizes, TenantArchiveRestoreService restores) {
         this.guard = guard;
         this.service = service;
         this.moves = moves;
         this.purges = purges;
+        this.sizes = sizes;
+        this.restores = restores;
     }
 
     @PostMapping("/tenants")
@@ -134,11 +146,51 @@ public class ProvisioningController {
      * (external_id oniv), bukan ULID; body {oniv_tenant_id} sebagai pengaman. Lihat {@link TenantPurgeService}.
      */
     @PostMapping("/tenants/{id}/purge")
-    public ProvisionPurgeResult purge(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
-                                      @PathVariable("id") String id,
-                                      @RequestBody(required = false) ProvisionPurgeRequest request) {
+    public ResponseEntity<ProvisionPurgeResult> purge(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                                      @PathVariable("id") String id,
+                                                      @RequestBody(required = false) ProvisionPurgeRequest request) {
         guard.check(key);
-        return purges.purge(id, request);
+        ProvisionPurgeResult result = purges.purge(id, request);
+        // ** 202 = job masih berjalan di aplikasi; oniv membaca status lewat GET sampai PURGED / FAILED
+        if (ProvisionPurgeResult.PURGING.equals(result.getStatus())) return ResponseEntity.accepted().body(result);
+        return ResponseEntity.ok(result);
+    }
+
+    /** status job purge: PURGING (tahap, baris terhapus per tabel), PURGED, FAILED (error); 404 = belum pernah dipurge */
+    @GetMapping("/tenants/{id}/purge")
+    public ProvisionPurgeResult purgeStatus(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                            @PathVariable("id") String id) {
+        guard.check(key);
+        return purges.status(id).orElseThrow(() -> new TenantDatabaseException(404, "belum ada purge untuk tenant " + id));
+    }
+
+    /** ukuran data tenant (oniv: peringatan tenant besar) */
+    @GetMapping("/tenants/{id}/size")
+    public TenantSizeResult size(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                 @PathVariable("id") String id) {
+        guard.check(key);
+        if (sizes == null) throw new NotSupportedException("size");
+        return sizes.size(id);
+    }
+
+    /**
+     * pulihkan arsip purge ke tenant yang sudah dibuat ulang dengan tenant key sama dan masih kosong (prosedur staff,
+     * lihat README "Arsip tenant")
+     */
+    @PostMapping("/tenants/{id}/archives/{archiveId}/restore")
+    public Map<String, Object> restore(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                       @PathVariable("id") String id, @PathVariable("archiveId") String archiveId) {
+        guard.check(key);
+        if (restores == null) throw new NotSupportedException("archive restore");
+        Map<String, Object> body = new LinkedHashMap<>();
+        Map<String, Long> tables = restores.restore(id, archiveId);
+        long rows = 0;
+        for (long each : tables.values()) rows += each;
+        body.put("tenant_key", id);
+        body.put("archive_id", archiveId);
+        body.put("rows", rows);
+        body.put("tables", tables);
+        return body;
     }
 
     @PostMapping("/tenants/{id}/sites")

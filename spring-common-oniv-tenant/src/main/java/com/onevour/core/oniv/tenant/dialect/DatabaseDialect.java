@@ -73,6 +73,31 @@ public interface DatabaseDialect {
         throw new UnsupportedOperationException("trigger tidak bisa dimatikan di engine ini");
     }
 
+    /**
+     * hapus paling banyak {@code ?} (parameter terakhir) baris tabel yang cocok {@code where} (null = semua baris);
+     * dipakai hapus bertahap purge / bersihkan asal pindah DB, satu transaksi pendek per batch
+     */
+    String deleteBatch(String quotedTable, String where);
+
+    /** perintah batas waktu statement dan tunggu kunci untuk transaksi batch berikutnya */
+    List<String> batchTimeouts(java.time.Duration statement, java.time.Duration lock);
+
+    /** kembalikan batas waktu sesi ke nilai server sebelum koneksi kembali ke pool (engine yang memakai setelan sesi) */
+    default List<String> resetBatchTimeouts() {
+        return java.util.Collections.emptyList();
+    }
+
+    /** ikat nilai teks arsip ke kolom apa pun (angka, tanggal, json, uuid): engine yang mengubah ke tipe kolom */
+    default void bindText(java.sql.PreparedStatement statement, int index, String value) throws java.sql.SQLException {
+        statement.setString(index, value);
+    }
+
+    /** ukuran database yang sedang dipakai koneksi (data + indeks), byte */
+    long databaseBytes(java.sql.Connection connection) throws java.sql.SQLException;
+
+    /** ukuran tabel (data + indeks, byte) dan perkiraan jumlah baris dari statistik engine; null = tabel tidak ada */
+    long[] tableStats(java.sql.Connection connection, String table) throws java.sql.SQLException;
+
     /** naikkan sequence tabel sampai nilai terbesar hasil salin, supaya INSERT berikutnya tidak bentrok */
     default void advanceSequences(java.sql.Connection connection, String table) throws java.sql.SQLException {
     }

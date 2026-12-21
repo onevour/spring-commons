@@ -41,6 +41,16 @@ class TenantRowsTest {
         public List<String> afterMove() {
             return new ArrayList<>();
         }
+
+        @Override
+        public List<String> batchTimeouts(java.time.Duration statement, java.time.Duration lock) {
+            return new ArrayList<>();
+        }
+
+        @Override
+        public List<String> resetBatchTimeouts() {
+            return new ArrayList<>();
+        }
     };
 
     private final DataSource source = database();

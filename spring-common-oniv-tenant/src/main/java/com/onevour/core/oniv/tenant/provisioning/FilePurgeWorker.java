@@ -2,6 +2,10 @@ package com.onevour.core.oniv.tenant.provisioning;
 
 import lombok.extern.slf4j.Slf4j;
 
+import com.onevour.core.oniv.tenant.archive.TenantArchiver;
+
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
@@ -28,12 +32,19 @@ public class FilePurgeWorker implements Runnable {
     private final FilePurgeQueue queue;
     private final TenantFileStore store;
     private final Clock clock;
+    /** null = arsip tidak aktif; file dengan archive_id lalu gagal (diulang) sampai arsip dikonfigurasi */
+    private final TenantArchiver archiver;
     private Map<String, Long> lastCounts;
 
     public FilePurgeWorker(FilePurgeQueue queue, TenantFileStore store, Clock clock) {
+        this(queue, store, clock, null);
+    }
+
+    public FilePurgeWorker(FilePurgeQueue queue, TenantFileStore store, Clock clock, TenantArchiver archiver) {
         this.queue = queue;
         this.store = store;
         this.clock = clock;
+        this.archiver = archiver;
     }
 
     /** satu putaran; dipanggil scheduler library. Error antrean (database utama mati) hanya dicatat, putaran berikut mengulang */
@@ -64,6 +75,7 @@ public class FilePurgeWorker implements Runnable {
     private boolean delete(FilePurgeQueue.Claimed item) {
         int attempts = item.attempts + 1;
         try {
+            if (item.archiveId != null) archive(item);
             store.delete(item.file);
             queue.done(item.id, attempts, clock.millis());
             return true;
@@ -78,6 +90,20 @@ public class FilePurgeWorker implements Runnable {
             }
             return false;
         }
+    }
+
+    // ** file disalin terenkripsi ke arsip sebelum dihapus; file asal yang sudah tidak ada = tidak ada yang diarsip
+    private void archive(FilePurgeQueue.Claimed item) throws Exception {
+        if (archiver == null) throw new IllegalStateException("file harus diarsip (" + item.archiveId + ") tetapi arsip tidak aktif");
+        try (InputStream in = store.open(item.file)) {
+            if (in == null) return;
+            try (OutputStream out = archiver.fileOutput(item.archiveId, item.file)) {
+                byte[] buffer = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buffer)) >= 0) out.write(buffer, 0, n);
+            }
+        }
+        archiver.fileArchived(item.archiveId);
     }
 
     /** jeda sebelum percobaan berikutnya setelah {@code attempts} kali gagal */

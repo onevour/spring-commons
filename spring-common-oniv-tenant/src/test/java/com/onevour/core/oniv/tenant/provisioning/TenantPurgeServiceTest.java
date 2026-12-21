@@ -26,6 +26,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -54,7 +55,7 @@ class TenantPurgeServiceTest {
         Map<String, Long> deleted = new LinkedHashMap<>();
         deleted.put("journal", 0L);
         deleted.put("account", 68L);
-        when(rows.purge(dataSource, tenant)).thenReturn(deleted);
+        when(rows.purge(eq(dataSource), eq(tenant), any(), any())).thenReturn(deleted);
         java.util.List<String> order = new java.util.ArrayList<>();
         when(seeder.beforePurge(dataSource, tenant)).thenReturn(() -> order.add("files"));
         org.mockito.Mockito.doAnswer(i -> order.add("purged")).when(seeder).purged(tenant);
@@ -80,7 +81,7 @@ class TenantPurgeServiceTest {
         registered(tenant);
         java.util.List<TenantFile> files = Arrays.asList(new TenantFile("s3", "photo/S001/a.jpg"), new TenantFile("s3", "doc/S001/b.pdf"));
         when(seeder.purgeFiles(dataSource, tenant)).thenReturn(files);
-        when(rows.purge(dataSource, tenant)).thenReturn(Collections.singletonMap("employee", 2L));
+        when(rows.purge(eq(dataSource), eq(tenant), any(), any())).thenReturn(Collections.singletonMap("employee", 2L));
         when(queue.pending("S001")).thenReturn(2L);
 
         // Act
@@ -90,8 +91,8 @@ class TenantPurgeServiceTest {
         org.mockito.InOrder order = org.mockito.Mockito.inOrder(queue, rows);
         order.verify(queue).hold(org.mockito.ArgumentMatchers.eq("S001"), org.mockito.ArgumentMatchers.eq(files),
                 org.mockito.ArgumentMatchers.anyLong());
-        order.verify(rows).purge(dataSource, tenant);
-        order.verify(queue).release(org.mockito.ArgumentMatchers.eq("S001"), org.mockito.ArgumentMatchers.anyLong());
+        order.verify(rows).purge(eq(dataSource), eq(tenant), any(), any());
+        order.verify(queue).release(eq("S001"), org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.anyLong());
         assertThat(result.getFilesQueued()).isEqualTo(2);
         assertThat(result.getFilesPending()).isEqualTo(2);
     }
@@ -108,7 +109,7 @@ class TenantPurgeServiceTest {
 
         // Assert
         assertThat(((TenantDatabaseException) refused).getStatus()).isEqualTo(501);
-        verify(rows, never()).purge(any(), any());
+        verify(rows, never()).purge(any(), any(), any(), any());
     }
 
     @Test
@@ -126,18 +127,18 @@ class TenantPurgeServiceTest {
         // Assert
         assertThat(result.getStatus()).isEqualTo(ProvisionPurgeResult.ALREADY_PURGED);
         assertThat(result.getFilesPending()).isEqualTo(5);
-        verify(queue).release(org.mockito.ArgumentMatchers.eq("S001"), org.mockito.ArgumentMatchers.anyLong());
+        verify(queue).release(eq("S001"), org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.anyLong());
     }
 
     @Test
-    void shouldDropOwnDatabaseAfterRowsWhenTierIsDedicated() {
+    void shouldDropOwnDatabaseWithoutDeletingRowsWhenTierIsDedicated() {
         // Arrange
         RoutedTenant tenant = tenant("E009", "SUSPENDED", "2026-12-20", Tier.DEDICATED);
         registered(tenant);
         RoutedTenant site = tenant("E009-S002", "SUSPENDED", null, Tier.DEDICATED);
         when(routing.sameDatabase(tenant)).thenReturn(Arrays.asList(tenant, site));
         when(creator.exists(tenant.getPlacement())).thenReturn(true);
-        when(rows.purge(dataSource, tenant)).thenReturn(Collections.singletonMap("account", 3L));
+        when(rows.purge(eq(dataSource), eq(tenant), any(), any())).thenReturn(Collections.singletonMap("account", 3L));
 
         // Act
         ProvisionPurgeResult result = service.purge("E009", request(ONIV));
@@ -146,6 +147,7 @@ class TenantPurgeServiceTest {
         assertThat(result.getMode()).isEqualTo(ProvisionPurgeResult.DROP_DATABASE);
         verify(pools).close(tenant.getPlacement().poolKey());
         verify(creator).drop(tenant.getPlacement());
+        verify(rows, never()).purge(any(), any(), any(), any());
     }
 
     @Test
@@ -155,7 +157,7 @@ class TenantPurgeServiceTest {
         registered(tenant);
         RoutedTenant other = tenant("E010", "ACTIVE", null, Tier.DEDICATED);
         when(routing.sameDatabase(tenant)).thenReturn(Arrays.asList(tenant, other));
-        when(rows.purge(dataSource, tenant)).thenReturn(Collections.singletonMap("account", 3L));
+        when(rows.purge(eq(dataSource), eq(tenant), any(), any())).thenReturn(Collections.singletonMap("account", 3L));
 
         // Act
         ProvisionPurgeResult result = service.purge("E009", request(ONIV));
@@ -187,7 +189,7 @@ class TenantPurgeServiceTest {
         assertThat(notRemoved).hasMessageContaining("TENANT_NOT_REMOVED");
         assertThat(unpaid).hasMessageContaining("TENANT_NOT_REMOVED");
         assertThat(tooEarly).hasMessageContaining("TENANT_NOT_REMOVED");
-        verify(rows, never()).purge(any(), any());
+        verify(rows, never()).purge(any(), any(), any(), any());
     }
 
     @Test
@@ -200,13 +202,16 @@ class TenantPurgeServiceTest {
 
         // Assert
         assertThat(result.getStatus()).isEqualTo(ProvisionPurgeResult.ALREADY_PURGED);
-        verify(rows, never()).purge(any(), any());
+        verify(rows, never()).purge(any(), any(), any(), any());
     }
 
     private void registered(RoutedTenant tenant) {
         when(routing.evict(tenant.getTenantKey())).thenReturn(Optional.of(tenant));
         when(routing.dataSource(tenant)).thenReturn(dataSource);
         when(routing.sameDatabase(tenant)).thenReturn(Collections.singletonList(tenant));
+        // ** versi Consumer memanggil versi list yang di-mock test
+        org.mockito.Mockito.doCallRealMethod().when(seeder).purgeFiles(any(DataSource.class), any(RoutedTenant.class),
+                any(java.util.function.Consumer.class));
     }
 
     private static RoutedTenant tenant(String key, String status, String purgeAfter, Tier tier) {

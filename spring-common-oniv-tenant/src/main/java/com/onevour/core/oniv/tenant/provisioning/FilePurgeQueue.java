@@ -36,7 +36,11 @@ public class FilePurgeQueue {
     static final String DDL = "CREATE TABLE IF NOT EXISTS " + TABLE + " ("
             + "id VARCHAR(36) NOT NULL PRIMARY KEY, tenant_key VARCHAR(128) NOT NULL, store VARCHAR(32) NOT NULL, "
             + "object_key VARCHAR(1024) NOT NULL, status VARCHAR(16) NOT NULL, attempts INT NOT NULL, "
-            + "last_error VARCHAR(500), next_attempt_at BIGINT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)";
+            + "last_error VARCHAR(500), next_attempt_at BIGINT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, "
+            + "archive_id VARCHAR(160))";
+
+    /** 2.5.0: arsip tujuan file sebelum dihapus (prod); tabel 2.4.1 ditambah kolomnya */
+    static final String ADD_ARCHIVE = "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS archive_id VARCHAR(160)";
 
     static final String INDEX_DUE = "CREATE INDEX IF NOT EXISTS ix_" + TABLE + "_due ON " + TABLE + " (status, next_attempt_at)";
     static final String INDEX_TENANT = "CREATE INDEX IF NOT EXISTS ix_" + TABLE + "_tenant ON " + TABLE + " (tenant_key, status)";
@@ -47,12 +51,19 @@ public class FilePurgeQueue {
         public final String tenantKey;
         public final TenantFile file;
         public final int attempts;
+        /** arsip tujuan file sebelum dihapus; null = langsung dihapus */
+        public final String archiveId;
 
         public Claimed(String id, String tenantKey, TenantFile file, int attempts) {
+            this(id, tenantKey, file, attempts, null);
+        }
+
+        public Claimed(String id, String tenantKey, TenantFile file, int attempts, String archiveId) {
             this.id = id;
             this.tenantKey = tenantKey;
             this.file = file;
             this.attempts = attempts;
+            this.archiveId = archiveId;
         }
     }
 
@@ -63,17 +74,36 @@ public class FilePurgeQueue {
         this.jdbc = new JdbcTemplate(mainDataSource);
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(mainDataSource));
         jdbc.execute(DDL);
+        jdbc.execute(ADD_ARCHIVE);
         jdbc.execute(INDEX_DUE);
         jdbc.execute(INDEX_TENANT);
     }
 
-    /** simpan file tenant sebagai WAITING sebelum barisnya dihapus; file yang sudah menunggu tidak digandakan */
+    /** batch simpan file purge; seeder mengalirkan file, library menyimpan per {@value} file (memori tetap kecil) */
+    public static final int HOLD_BATCH = 1_000;
+
+    /**
+     * simpan satu batch file tenant (paling banyak {@link #HOLD_BATCH}) sebagai WAITING sebelum barisnya dihapus; file
+     * yang sudah menunggu (purge diulang) tidak digandakan. Dicek per batch, tidak memuat semua file tenant.
+     */
     public int hold(String tenantKey, Collection<TenantFile> files, long now) {
+        Set<TenantFile> unique = new LinkedHashSet<>(files);
+        if (unique.isEmpty()) return 0;
+        Set<String> keys = new HashSet<>();
+        for (TenantFile file : unique) keys.add(file.getKey());
+        StringBuilder marks = new StringBuilder();
+        List<Object> params = new ArrayList<>();
+        params.add(tenantKey);
+        params.add(WAITING);
+        for (String key : keys) {
+            marks.append(marks.length() == 0 ? "?" : ", ?");
+            params.add(key);
+        }
         Set<TenantFile> waiting = new HashSet<>(jdbc.query("SELECT store, object_key FROM " + TABLE
-                        + " WHERE tenant_key = ? AND status = ?",
-                (rs, i) -> new TenantFile(rs.getString(1), rs.getString(2)), tenantKey, WAITING));
+                        + " WHERE tenant_key = ? AND status = ? AND object_key IN (" + marks + ")",
+                (rs, i) -> new TenantFile(rs.getString(1), rs.getString(2)), params.toArray()));
         List<Object[]> rows = new ArrayList<>();
-        for (TenantFile file : new LinkedHashSet<>(files)) {
+        for (TenantFile file : unique) {
             if (waiting.contains(file)) continue;
             rows.add(new Object[]{UUID.randomUUID().toString(), tenantKey, file.getStore(), file.getKey(), WAITING, 0, now, now, now});
         }
@@ -85,8 +115,13 @@ public class FilePurgeQueue {
 
     /** baris tenant sudah terhapus: semua file WAITING tenant siap dihapus worker */
     public int release(String tenantKey, long now) {
-        return jdbc.update("UPDATE " + TABLE + " SET status = ?, next_attempt_at = ?, updated_at = ? WHERE tenant_key = ? AND status = ?",
-                PENDING, now, now, tenantKey, WAITING);
+        return release(tenantKey, null, now);
+    }
+
+    /** sama dengan {@link #release(String, long)}; {@code archiveId} terisi = worker menyalin file ke arsip dulu */
+    public int release(String tenantKey, String archiveId, long now) {
+        return jdbc.update("UPDATE " + TABLE + " SET status = ?, next_attempt_at = ?, updated_at = ?, archive_id = ? "
+                + "WHERE tenant_key = ? AND status = ?", PENDING, now, now, archiveId, tenantKey, WAITING);
     }
 
     /** file tenant yang belum selesai dihapus (PENDING / RUNNING) */
@@ -118,10 +153,10 @@ public class FilePurgeQueue {
      */
     public List<Claimed> claim(int limit, long now) {
         List<Claimed> claimed = transaction.execute(status -> {
-            List<Claimed> rows = jdbc.query("SELECT id, tenant_key, store, object_key, attempts FROM " + TABLE
+            List<Claimed> rows = jdbc.query("SELECT id, tenant_key, store, object_key, attempts, archive_id FROM " + TABLE
                             + " WHERE status = ? AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ? FOR UPDATE SKIP LOCKED",
                     (rs, i) -> new Claimed(rs.getString(1), rs.getString(2), new TenantFile(rs.getString(3), rs.getString(4)),
-                            rs.getInt(5)), PENDING, now, limit);
+                            rs.getInt(5), rs.getString(6)), PENDING, now, limit);
             List<Object[]> updates = new ArrayList<>();
             for (Claimed row : rows) updates.add(new Object[]{RUNNING, now, row.id});
             if (!updates.isEmpty()) {

@@ -22,7 +22,15 @@ public final class TenantTables {
      * tabel milik library di database utama (catatan pindah DB): bukan data tenant, tidak pernah dipindah, dan aplikasi
      * tidak perlu menyebutnya di aturan pindahnya sendiri
      */
-    public static final Set<String> LIBRARY_TABLES = Set.of(JdbcMoveStore.TABLE);
+    public static final Set<String> LIBRARY_TABLES = Set.of(JdbcMoveStore.TABLE,
+            com.onevour.core.oniv.tenant.provisioning.FilePurgeQueue.TABLE,
+            com.onevour.core.oniv.tenant.provisioning.PurgeStore.TABLE,
+            com.onevour.core.oniv.tenant.provisioning.PurgeStore.TABLES,
+            com.onevour.core.oniv.tenant.archive.ArchiveStore.TABLE);
+
+    /** kolom pertama syarat baris, mis. {@code company_id = ?} / {@code "company_id" IN (..)} */
+    private static final java.util.regex.Pattern FILTER_COLUMN =
+            java.util.regex.Pattern.compile("^\\s*[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\\s*(=|IN\\b|LIKE\\b|= ANY)", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     private TenantTables() {
     }
@@ -96,5 +104,51 @@ public final class TenantTables {
             pending.removeAll(ready);
         }
         return ordered;
+    }
+
+    /**
+     * tabel tenant yang syarat barisnya tidak didukung indeks: hapus bertahap / arsip / pindah DB memindai seluruh tabel
+     * per batch bila kolom pertama syarat ({@code company_id = ?}) bukan kolom pertama indeks atau primary key. Dipakai
+     * test aplikasi dan log saat start; kosong = semua aman.
+     *
+     * @return satu pesan per tabel bermasalah
+     */
+    public static List<String> missingTenantIndex(Connection connection, Collection<TenantTable> tables) throws SQLException {
+        List<String> problems = new ArrayList<>();
+        DatabaseMetaData meta = connection.getMetaData();
+        for (TenantTable table : tables) {
+            if (table.getWhere() == null) continue;
+            java.util.regex.Matcher matcher = FILTER_COLUMN.matcher(table.getWhere());
+            if (!matcher.find()) {
+                problems.add(table.getName() + ": syarat baris '" + table.getWhere() + "' tidak diawali kolom tenant (subquery?), "
+                        + "tidak bisa dicek; beri kolom tenant langsung");
+                continue;
+            }
+            String column = matcher.group(1).toLowerCase(Locale.ROOT);
+            if (!leadingColumns(meta, connection, table.getName()).contains(column)) {
+                problems.add(table.getName() + ": tidak ada indeks yang diawali kolom " + column);
+            }
+        }
+        return problems;
+    }
+
+    /** kolom pertama setiap indeks dan primary key tabel (huruf kecil) */
+    private static Set<String> leadingColumns(DatabaseMetaData meta, Connection connection, String table) throws SQLException {
+        Set<String> leading = new HashSet<>();
+        for (String name : new String[]{table, table.toLowerCase(Locale.ROOT), table.toUpperCase(Locale.ROOT)}) {
+            try (ResultSet rows = meta.getIndexInfo(connection.getCatalog(), connection.getSchema(), name, false, true)) {
+                while (rows.next()) {
+                    String column = rows.getString("COLUMN_NAME");
+                    if (column != null && rows.getShort("ORDINAL_POSITION") == 1) leading.add(column.toLowerCase(Locale.ROOT));
+                }
+            }
+            try (ResultSet rows = meta.getPrimaryKeys(connection.getCatalog(), connection.getSchema(), name)) {
+                while (rows.next()) {
+                    if (rows.getShort("KEY_SEQ") == 1) leading.add(rows.getString("COLUMN_NAME").toLowerCase(Locale.ROOT));
+                }
+            }
+            if (!leading.isEmpty()) break;
+        }
+        return leading;
     }
 }
