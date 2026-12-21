@@ -240,7 +240,7 @@ public class CsaTenantDataMover implements TenantDataMover {
 
 | Bagian | Arti |
 | --- | --- |
-| `tables(connection, tenant, COPY / REMOVE)` | daftar tabel, induk dulu; hapus memakai urutan terbalik. Tabel yang tidak boleh dihapus tidak dimasukkan ke daftar `REMOVE` |
+| `tables(connection, tenant, COPY / REMOVE / PURGE)` | daftar tabel, induk dulu; hapus memakai urutan terbalik. Tabel yang tidak boleh dihapus tidak dimasukkan ke daftar `REMOVE`. `PURGE` (2.4.0) = semua baris tenant, termasuk company / site / user / sesi |
 | `TenantTable.rows(name, where, params...)` | baris tenant; parameter `?` berurutan, `Collection` diikat sebagai array (PostgreSQL `= any(?)`) |
 | `TenantTable.all(name)` | semua baris (katalog global) |
 | `.onlyIfTargetEmpty()` | disalin hanya bila tujuan belum punya barisnya (katalog, data company yang dipakai beberapa site) |
@@ -277,7 +277,7 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | POST | `/tenants/{id}/resume` | 204 |
 | POST | `/tenants/{id}/move` | 202; pindah berjalan di latar |
 | POST | `/tenants/{id}/placement/evict` | 204; baca ulang tenant dari registry |
-| POST | `/tenants/{id}/purge` | 404 NOT_IMPLEMENTED; hapus database setelah 90 hari belum diseragamkan |
+| POST | `/tenants/{tenantKey}/purge` | (2.4.0) 200 `{tenant_key, status, mode, tables, rows, duration_ms}`; body `{oniv_tenant_id, reason}`. Lihat [Purge](#purge-240) |
 | POST | `/tenants/{id}/sites` | 200 `{site_id, login_url}` |
 | PUT | `/tenants/{id}/sites/{siteId}` | 204 |
 | PUT | `/tenants/{id}/sites/{siteId}/modules` | 204 (`siteModules`, langganan per site) |
@@ -413,7 +413,7 @@ supaya klien hanya melihat satu bentuk error.
 - Tenant yang sedang dibuat hanya disimpan di cache sampai oniv-account menulis registry. Bila aplikasi restart di
   antara keduanya, panggilan ulang bisa membuat data ganda atau dijawab 409.
 - `require()` belum menyelesaikan oniv id milik site.
-- `purge` (hapus database setelah 90 hari) belum diseragamkan dan menjawab 404 NOT_IMPLEMENTED.
+- Purge per site (site tambahan yang dicabut sementara company tetap jalan) belum ada; purge selalu seluruh tenant.
 - Satu pindah DB pada satu waktu per instance; catatan pindah ada di `oniv_tenant_move` database utama.
 - Selama batch PostgreSQL berjalan pada tabel ber-trigger, `ALTER TABLE ... DISABLE TRIGGER` mengunci tabel itu sebentar
   (satu batch) untuk tenant lain di database yang sama. User runtime harus pemilik tabel.
@@ -426,3 +426,31 @@ gabungan semua site; modul / limit satu site lewat `PUT /tenants/{id}/sites/{sit
 `TenantSeeder.siteModules` / `siteLimits`, default tidak melakukan apa-apa). oniv juga menulis `modules` / `limits`
 ke atribut site registry (`RegistrySite.attributes`, registry V6); tenant site ("TENANT-SITE", termasuk site utama)
 memakai atribut company yang ditimpa atribut site per kunci.
+
+## Purge (2.4.0)
+
+Hapus permanen tenant yang dicabut oniv (job `PURGE` setelah masa tunggu 90 hari, atau "hapus permanen sekarang"
+staff). Dikerjakan `TenantPurgeService`, sama di semua aplikasi. Rancangan: [docs/purge-design.md](docs/purge-design.md).
+
+`POST /api/internal/provisioning/tenants/{tenantKey}/purge` dengan body `{"oniv_tenant_id": "<ULID>", "reason": "..."}`.
+
+Pengaman:
+
+1. `{tenantKey}` = tenant key aplikasi (external_id oniv, mis. `S001`), **bukan ULID**: ULID site bisa dipakai tenant
+   lain setelah layanan ditambah lagi. Path berbentuk ULID ditolak `400`.
+2. `oniv_tenant_id` wajib sama dengan `oniv_tenant_id` tenant di registry, kalau tidak `409 TENANT_MISMATCH`.
+3. Tenant wajib `SUSPENDED` dengan atribut registry `removal.purge_after` (ditulis oniv saat mencabut) yang sudah lewat;
+   kalau tidak `409 TENANT_NOT_REMOVED`. Tenant yang ditangguhkan karena tagihan tidak pernah lolos.
+4. Tenant yang sedang pindah DB `409`.
+
+Cara hapus:
+
+| Tier | Hasil |
+| --- | --- |
+| `SHARED` | baris tenant dihapus per tabel (`TenantDataMover.tables(.., PURGE)`, anak dulu); database tetap |
+| `DEDICATED` / `ISOLATED` | baris dihapus, pool ditutup, lalu database dihapus (`DatabaseDialect.dropDatabase`, PostgreSQL `WITH (FORCE)`) dengan user provisioner node, hanya bila tidak ada tenant lain (selain site tenant itu) di database yang sama |
+
+Setelah itu `TenantSeeder.purged(tenant)` dipanggil untuk membersihkan hal di luar database (file, cache, push). Aman
+diulang: tenant yang sudah tidak terdaftar, atau database khususnya sudah tidak ada, dijawab `ALREADY_PURGED`. Aplikasi
+yang `TenantDataMover`-nya tidak mendukung `PURGE` menjawab 404 NOT_IMPLEMENTED. Registry dilepas oniv setelah purge
+sukses (`DELETE` tenant registry).

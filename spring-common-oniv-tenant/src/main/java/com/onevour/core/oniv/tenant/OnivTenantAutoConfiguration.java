@@ -10,6 +10,7 @@ import com.onevour.core.oniv.tenant.provisioning.ProvisioningKeyGuard;
 import com.onevour.core.oniv.tenant.provisioning.ProvisioningPath;
 import com.onevour.core.oniv.tenant.provisioning.TenantDatabaseCreator;
 import com.onevour.core.oniv.tenant.provisioning.TenantProvisioningService;
+import com.onevour.core.oniv.tenant.provisioning.TenantPurgeService;
 import com.onevour.core.oniv.tenant.provisioning.TenantSchema;
 import com.onevour.core.oniv.tenant.provisioning.TenantSeeder;
 import com.onevour.core.registry.RegistryAutoConfiguration;
@@ -162,6 +163,17 @@ public class OnivTenantAutoConfiguration {
                     duration -> Thread.sleep(duration.toMillis()), Clock.systemUTC());
         }
 
+        /** hapus permanen tenant yang dicabut oniv; tabel dari TenantDataMover (PURGE), tanpa hook = 501 */
+        @Bean
+        public TenantPurgeService tenantPurgeService(TenantRouting routing, TenantPools pools, TenantDatabaseCreator creator,
+                                                     ObjectProvider<TenantDataMover> mover, TenantSeeder seeder,
+                                                     TenantDatabaseProperties properties) {
+            TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
+            });
+            TenantRows rows = new TenantRows(properties.getEngine().getDialect(), dataMover);
+            return new TenantPurgeService(routing, pools, creator, rows, seeder, Clock.systemUTC());
+        }
+
         /**
          * Saat start: tabel semua database tenant diperbarui (TenantSchema idempoten), lalu pindah DB yang terputus
          * dipulihkan. Tenant yang gagal dimigrasi dicatat di log, tenant lain tetap jalan.
@@ -185,12 +197,13 @@ public class OnivTenantAutoConfiguration {
         @Bean
         public ProvisioningController provisioningController(@Value("${app.provisioning.key:}") String key,
                                                              @Value("${server.servlet.context-path:}") String contextPath,
-                                                             TenantProvisioningService service, TenantMoveService moves) {
+                                                             TenantProvisioningService service, TenantMoveService moves,
+                                                             TenantPurgeService purges) {
             if (ProvisioningPath.mappingFor(contextPath) == null) {
                 throw new IllegalStateException("server.servlet.context-path harus kosong atau /api supaya provisioning di "
                         + ProvisioningPath.URL + " (sekarang '" + contextPath + "')");
             }
-            return new ProvisioningController(new ProvisioningKeyGuard(key), service, moves);
+            return new ProvisioningController(new ProvisioningKeyGuard(key), service, moves, purges);
         }
     }
 }

@@ -73,6 +73,13 @@ public interface TenantSeeder {
     default void statusChanged(DataSource dataSource, RoutedTenant tenant, String status) {
     }
 
+    /**
+     * dipanggil setelah baris tenant dihapus permanen (purge): bersihkan hal di luar database, mis. file lampiran,
+     * cache, push device, job terjadwal. Database tenant mungkin sudah dihapus, jadi jangan membukanya. Aman diulang.
+     */
+    default void purged(RoutedTenant tenant) {
+    }
+
     default ProvisionSiteResult addSite(DataSource dataSource, RoutedTenant tenant, ProvisionSiteRequest request) {
         throw new NotSupportedException("sites");
     }

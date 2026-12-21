@@ -186,6 +186,24 @@ class TenantRowsTest {
     }
 
     @Test
+    void shouldPurgeTenantRowsPerTableChildrenFirstAndKeepOtherTenants() throws SQLException {
+        // Arrange
+        fill(source, 7L, 3);
+        fill(source, 8L, 2);
+
+        // Act
+        java.util.Map<String, Long> deleted = rows.purge(source, tenant);
+        java.util.Map<String, Long> again = rows.purge(source, tenant);
+
+        // Assert: urut hapus anak dulu, tenant lain utuh, diulang = 0 baris
+        assertThat(deleted).containsExactly(org.assertj.core.api.Assertions.entry("session", 0L),
+                org.assertj.core.api.Assertions.entry("log", 0L), org.assertj.core.api.Assertions.entry("child", 3L),
+                org.assertj.core.api.Assertions.entry("parent", 3L));
+        assertThat(again.values()).containsOnly(0L);
+        assertThat(count(source, "\"parent\" WHERE \"company_id\" = 8")).isEqualTo(2);
+    }
+
+    @Test
     void shouldFindTablesByColumnsAndOrderParentsFirst() throws SQLException {
         try (Connection connection = source.getConnection()) {
             // Act

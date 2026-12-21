@@ -42,7 +42,8 @@ public class PostgresDialect implements DatabaseDialect {
 
     @Override
     public String dropDatabase(String database) {
-        return "DROP DATABASE IF EXISTS \"" + DatabaseDialect.requireName(database) + "\"";
+        // ** WITH (FORCE), PostgreSQL 13+: koneksi pool instance lain ke database tenant diputus
+        return "DROP DATABASE IF EXISTS \"" + DatabaseDialect.requireName(database) + "\" WITH (FORCE)";
     }
 
     private static final java.util.regex.Pattern NEXTVAL = java.util.regex.Pattern.compile("nextval\\('([^']+)'");

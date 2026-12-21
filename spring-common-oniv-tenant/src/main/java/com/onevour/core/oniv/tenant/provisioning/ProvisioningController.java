@@ -6,6 +6,8 @@ import com.onevour.core.oniv.tenant.move.TenantMoveService;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionModulesRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionPurgeRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionPurgeResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionMoveRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteResult;
@@ -43,11 +45,14 @@ public class ProvisioningController {
     private final ProvisioningKeyGuard guard;
     private final TenantProvisioningService service;
     private final TenantMoveService moves;
+    private final TenantPurgeService purges;
 
-    public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves) {
+    public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves,
+                                  TenantPurgeService purges) {
         this.guard = guard;
         this.service = service;
         this.moves = moves;
+        this.purges = purges;
     }
 
     @PostMapping("/tenants")
@@ -124,12 +129,16 @@ public class ProvisioningController {
         return ResponseEntity.noContent().build();
     }
 
-    /** hapus database tenant setelah masa tunggu 90 hari: belum seragam, menunggu keputusan bersama */
+    /**
+     * hapus permanen tenant yang dicabut (setelah masa tunggu atau "hapus permanen sekarang"). {id} = tenant key aplikasi
+     * (external_id oniv), bukan ULID; body {oniv_tenant_id} sebagai pengaman. Lihat {@link TenantPurgeService}.
+     */
     @PostMapping("/tenants/{id}/purge")
-    public ResponseEntity<Void> purge(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
-                                      @PathVariable("id") String id) {
+    public ProvisionPurgeResult purge(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                      @PathVariable("id") String id,
+                                      @RequestBody(required = false) ProvisionPurgeRequest request) {
         guard.check(key);
-        throw new NotSupportedException("purge");
+        return purges.purge(id, request);
     }
 
     @PostMapping("/tenants/{id}/sites")

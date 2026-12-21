@@ -14,7 +14,9 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -97,6 +99,22 @@ public class TenantRows {
      * @return jumlah baris yang dihapus
      */
     public long remove(DataSource dataSource, RoutedTenant tenant) {
+        long total = 0;
+        for (long rows : delete(dataSource, tenant, MovePurpose.REMOVE).values()) total += rows;
+        return total;
+    }
+
+    /**
+     * hapus permanen semua baris tenant (purge): tabel dari {@link TenantDataMover#tables} dengan
+     * {@link MovePurpose#PURGE}, anak dulu, satu transaksi per tabel. Aman diulang: baris yang sudah terhapus = 0.
+     *
+     * @return jumlah baris terhapus per tabel, urut hapus
+     */
+    public Map<String, Long> purge(DataSource dataSource, RoutedTenant tenant) {
+        return delete(dataSource, tenant, MovePurpose.PURGE);
+    }
+
+    private Map<String, Long> delete(DataSource dataSource, RoutedTenant tenant, MovePurpose purpose) {
         String key = tenant.getTenantKey();
         try (Connection connection = dataSource.getConnection()) {
             boolean auto = connection.getAutoCommit();
@@ -104,13 +122,18 @@ public class TenantRows {
             execute(connection, dialect.beforeMove());
             try {
                 mover.prepare(connection);
-                List<TenantTable> tables = new ArrayList<>(mover.tables(connection, tenant, MovePurpose.REMOVE));
+                List<TenantTable> tables = new ArrayList<>(mover.tables(connection, tenant, purpose));
                 connection.commit();
                 Collections.reverse(tables);
+                Map<String, Long> deleted = new LinkedHashMap<>();
                 long total = 0;
-                for (TenantTable table : tables) total += delete(connection, table);
-                log.info("tenant {} dihapus: {} baris, {} tabel", key, total, tables.size());
-                return total;
+                for (TenantTable table : tables) {
+                    long rows = delete(connection, table);
+                    deleted.merge(table.getName(), rows, Long::sum);
+                    total += rows;
+                }
+                log.info("tenant {} dihapus ({}): {} baris, {} tabel", key, purpose, total, tables.size());
+                return deleted;
             } catch (SQLException | RuntimeException e) {
                 rollback(connection);
                 throw e;

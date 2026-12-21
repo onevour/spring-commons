@@ -64,6 +64,36 @@ public class TenantDatabaseCreator {
         }
     }
 
+    /** database tenant masih ada di node */
+    public boolean exists(DatabasePlacement placement) {
+        Node node = catalog.learn(placement);
+        try (Connection connection = connector.open(node.serverUrl(), catalog.provisioner(node.getKey()))) {
+            return exists(connection, node.getEngine().getDialect(), placement.getName());
+        } catch (SQLException e) {
+            throw new TenantDatabaseException(503, "database " + placement.poolKey() + " tidak bisa dicek: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * hapus database tenant (purge) dengan user provisioner node; koneksi lain ke database itu diputus dulu.
+     *
+     * @return true bila database dihapus, false bila sudah tidak ada
+     */
+    public boolean drop(DatabasePlacement placement) {
+        Node node = catalog.learn(placement);
+        DatabaseDialect dialect = node.getEngine().getDialect();
+        try (Connection connection = connector.open(node.serverUrl(), catalog.provisioner(node.getKey()))) {
+            if (!exists(connection, dialect, placement.getName())) return false;
+            try (Statement statement = connection.createStatement()) {
+                statement.execute(dialect.dropDatabase(placement.getName()));
+            }
+            log.info("database tenant {} dihapus dari {}", placement.poolKey(), node);
+            return true;
+        } catch (SQLException e) {
+            throw new TenantDatabaseException(503, "database " + placement.poolKey() + " tidak bisa dihapus: " + e.getMessage(), e);
+        }
+    }
+
     private static boolean exists(Connection connection, DatabaseDialect dialect, String database) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(dialect.existsQuery())) {
             statement.setString(1, database);

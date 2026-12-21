@@ -5,5 +5,11 @@ public enum MovePurpose {
 
     COPY,
 
-    REMOVE
+    REMOVE,
+
+    /**
+     * hapus permanen tenant yang dicabut (purge oniv): semua baris tenant, termasuk data company / site / user / sesi
+     * yang tidak ikut REMOVE. Tidak didukung aplikasi = 501.
+     */
+    PURGE
 }

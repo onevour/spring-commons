@@ -31,8 +31,9 @@ class ProvisioningControllerTest {
 
     private final TenantProvisioningService service = mock(TenantProvisioningService.class);
     private final TenantMoveService moves = mock(TenantMoveService.class);
+    private final TenantPurgeService purges = mock(TenantPurgeService.class);
     private final MockMvc mvc = MockMvcBuilders.standaloneSetup(
-            new ProvisioningController(new ProvisioningKeyGuard(KEY), service, moves)).build();
+            new ProvisioningController(new ProvisioningKeyGuard(KEY), service, moves, purges)).build();
 
     @Test
     void shouldCreateTenantWithSnakeCaseBodyWhenKeyIsRight() throws Exception {
@@ -69,9 +70,27 @@ class ProvisioningControllerTest {
                 .andExpect(jsonPath("$.code").value(404))
                 .andExpect(jsonPath("$.error").value(NotSupportedException.ERROR))
                 .andExpect(jsonPath("$.message").value("users not implemented di aplikasi ini"));
-        mvc.perform(post("/api/internal/provisioning/tenants/4-A/purge").header(ProvisioningKeyGuard.HEADER, KEY))
-                .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.error").value(NotSupportedException.ERROR));
+    }
+
+    @Test
+    void shouldPurgeTenantByTenantKeyWithOnivIdInBody() throws Exception {
+        // Arrange
+        com.onevour.core.oniv.tenant.provisioning.payload.ProvisionPurgeResult result =
+                new com.onevour.core.oniv.tenant.provisioning.payload.ProvisionPurgeResult();
+        result.setTenantKey("S001");
+        result.setStatus("PURGED");
+        result.setRows(68);
+        when(purges.purge(org.mockito.ArgumentMatchers.eq("S001"), any())).thenReturn(result);
+
+        // Act + Assert
+        mvc.perform(post("/api/internal/provisioning/tenants/S001/purge").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"oniv_tenant_id\":\"01M9SWEEK98DV3SVT9CEW8FTHT\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenant_key").value("S001"))
+                .andExpect(jsonPath("$.status").value("PURGED"))
+                .andExpect(jsonPath("$.rows").value(68));
+        verify(purges).purge(org.mockito.ArgumentMatchers.eq("S001"),
+                org.mockito.ArgumentMatchers.argThat(r -> "01M9SWEEK98DV3SVT9CEW8FTHT".equals(r.getOnivTenantId())));
     }
 
     @Test
