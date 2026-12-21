@@ -55,6 +55,9 @@ class TenantPurgeServiceTest {
         deleted.put("journal", 0L);
         deleted.put("account", 68L);
         when(rows.purge(dataSource, tenant)).thenReturn(deleted);
+        java.util.List<String> order = new java.util.ArrayList<>();
+        when(seeder.beforePurge(dataSource, tenant)).thenReturn(() -> order.add("files"));
+        org.mockito.Mockito.doAnswer(i -> order.add("purged")).when(seeder).purged(tenant);
 
         // Act
         ProvisionPurgeResult result = service.purge("S001", request(ONIV));
@@ -64,7 +67,7 @@ class TenantPurgeServiceTest {
         assertThat(result.getMode()).isEqualTo(ProvisionPurgeResult.DELETE_ROWS);
         assertThat(result.getRows()).isEqualTo(68);
         verify(creator, never()).drop(any());
-        verify(seeder).purged(tenant);
+        assertThat(order).containsExactly("files", "purged");
     }
 
     @Test

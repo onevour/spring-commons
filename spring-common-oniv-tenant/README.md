@@ -450,7 +450,8 @@ Cara hapus:
 | `SHARED` | baris tenant dihapus per tabel (`TenantDataMover.tables(.., PURGE)`, anak dulu); database tetap |
 | `DEDICATED` / `ISOLATED` | baris dihapus, pool ditutup, lalu database dihapus (`DatabaseDialect.dropDatabase`, PostgreSQL `WITH (FORCE)`) dengan user provisioner node, hanya bila tidak ada tenant lain (selain site tenant itu) di database yang sama |
 
-Setelah itu `TenantSeeder.purged(tenant)` dipanggil untuk membersihkan hal di luar database (file, cache, push). Aman
+Sebelum baris dihapus, `TenantSeeder.beforePurge(dataSource, tenant)` dipanggil selagi data masih utuh (mis. kumpulkan
+key object storage); Runnable balikannya dijalankan setelah baris terhapus. Setelah itu `TenantSeeder.purged(tenant)` dipanggil untuk membersihkan hal di luar database (file, cache, push). Aman
 diulang: tenant yang sudah tidak terdaftar, atau database khususnya sudah tidak ada, dijawab `ALREADY_PURGED`. Aplikasi
 yang `TenantDataMover`-nya tidak mendukung `PURGE` menjawab 404 NOT_IMPLEMENTED. Registry dilepas oniv setelah purge
 sukses (`DELETE` tenant registry).

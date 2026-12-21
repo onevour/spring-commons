@@ -74,6 +74,16 @@ public interface TenantSeeder {
     }
 
     /**
+     * dipanggil sebelum baris tenant dihapus permanen (purge), database tenant masih utuh: kumpulkan hal di luar database
+     * yang ikut dihapus (mis. key object storage lampiran / gambar). Runnable balikan dijalankan setelah semua baris
+     * terhapus (dan database khusus tenant dihapus); null = tidak ada. Gagal di sini = purge dibatalkan sebelum ada
+     * baris yang terhapus.
+     */
+    default Runnable beforePurge(DataSource dataSource, RoutedTenant tenant) {
+        return null;
+    }
+
+    /**
      * dipanggil setelah baris tenant dihapus permanen (purge): bersihkan hal di luar database, mis. file lampiran,
      * cache, push device, job terjadwal. Database tenant mungkin sudah dihapus, jadi jangan membukanya. Aman diulang.
      */

@@ -2,6 +2,7 @@ package com.onevour.core.oniv.tenant.provisioning;
 
 import com.onevour.core.oniv.tenant.DatabasePlacement;
 import com.onevour.core.oniv.tenant.RoutedTenant;
+import com.onevour.core.oniv.tenant.TenantContext;
 import com.onevour.core.oniv.tenant.Tier;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.TenantPools;
@@ -11,6 +12,7 @@ import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionPurgeRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionPurgeResult;
 import lombok.extern.slf4j.Slf4j;
 
+import javax.sql.DataSource;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -90,13 +92,16 @@ public class TenantPurgeService {
             seeder.purged(tenant);
             return result(tenantKey, ProvisionPurgeResult.ALREADY_PURGED, ProvisionPurgeResult.DROP_DATABASE, null, started);
         }
-        Map<String, Long> deleted = rows.purge(routing.dataSource(tenant), tenant);
+        DataSource dataSource = routing.dataSource(tenant);
+        Runnable afterRows = TenantContext.call(tenantKey, () -> seeder.beforePurge(dataSource, tenant));
+        Map<String, Long> deleted = rows.purge(dataSource, tenant);
         String mode = ProvisionPurgeResult.DELETE_ROWS;
         if (own) {
             pools.close(placement.poolKey());
             creator.drop(placement);
             mode = ProvisionPurgeResult.DROP_DATABASE;
         }
+        if (afterRows != null) afterRows.run();
         seeder.purged(tenant);
         ProvisionPurgeResult result = result(tenantKey, ProvisionPurgeResult.PURGED, mode, deleted, started);
         log.info("tenant {} dihapus permanen ({}): {} baris, alasan {}", tenantKey, mode, result.getRows(),
