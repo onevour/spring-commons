@@ -1,0 +1,239 @@
+# Rancangan: tenant besar (purge, arsip, pindah DB)
+
+Status: **rancangan**, belum dikerjakan. Pemilik: library `spring-common-oniv-tenant`; dipakai ERP, HR, Salesman, CSA,
+DRC dan oniv-account. Terkait: [purge-design.md](purge-design.md), README "Purge (2.4.0)" dan "Hapus file tenant
+(2.4.1)", standar `engineering-standard/standards/oniv-tenant-database.md` (satu kode di library, versi sama),
+`performance.md` §1.7 (proses berat lewat job, bukan request yang menunggu).
+
+Pemicu: pertanyaan Zul "bagaimana purge untuk tenant 60 GB di prod". Ukuran acuan dokumen ini: satu tenant 60 GB,
+puluhan juta baris di tabel terbesar, di database bersama dengan tenant lain yang tetap aktif.
+
+## 1. Keadaan sekarang (dicek di kode 2.4.1)
+
+| Temuan | Benar? | Bukti |
+| --- | --- | --- |
+| Purge SHARED: satu `DELETE` per tabel, satu commit per tabel, tanpa batch, tanpa `statement_timeout` / `lock_timeout` | **benar** | `TenantRows.delete(Connection, TenantTable)`: `DELETE FROM t WHERE ...` lalu `commit()` |
+| Purge berjalan sinkron di dalam panggilan HTTP oniv | **benar** | `ProvisioningController` → `TenantPurgeService.purge` langsung |
+| Timeout baca oniv untuk purge | **120 detik**, bukan 30 | semua `*ProvisioningRestRepository.purge` memakai `CREATE_READ_TIMEOUT_MS = 120_000` |
+| Timeout → oniv mengulang padahal aplikasi masih menghapus | **benar** | job PURGE gagal → backoff 1, 2, 4, 8 menit, maks. 5 percobaan; library tidak punya kunci "purge sedang jalan", jadi dua `DELETE` besar bisa berjalan bersamaan di tabel yang sama |
+| Purge DEDICATED = DROP, aman | **sebagian**: library **menghapus baris dulu** baru DROP | `TenantPurgeService.purge`: `rows.purge(...)` lalu `creator.drop(...)`; untuk 60 GB baris dihapus percuma berjam-jam sebelum DROP |
+| MOVE_DB sudah async dan dipoll oniv | **benar** | `TenantMoveService` + executor; oniv `ProvisioningRunner.moveDb` membaca status, `StepWaitingException` |
+| MOVE_DB membaca dalam satu transaksi snapshot | **benar** | `TenantRows.copy`: `REPEATABLE_READ`, satu transaksi baca untuk semua tabel, fetch 500, tulis commit per 500 |
+| Gagal di tengah = salinan dihapus, mulai dari nol | **benar** | `cleanup(to, started, key)`; restart saat `COPYING` = `abandon` |
+| Tenant MAINTENANCE selama salin | **koreksi: READ_ONLY**, bukan MAINTENANCE | `MoveStage.READ_ONLY` / registry `MOVING`: baca boleh, tulis ditolak selama seluruh salin. Untuk 60 GB tetap berjam-jam tanpa bisa transaksi |
+| Bersihkan asal setelah pindah | **masalah sama dengan purge** | tahap `CLEANING` memakai `TenantRows.remove` = `DELETE` per tabel tanpa batch (async, tetapi tetap satu transaksi besar per tabel) |
+| Arsip sebelum hapus (disetujui Zul: arsip 30 hari, prod saja) | **belum ada** | tidak ada ekspor; `purge_after = hari ini + retention-days (90)`, `ProductPurgeScheduler` 02.30 WIB |
+
+Dampak di prod untuk tenant 60 GB di database bersama: panggilan oniv putus di 120 detik, `DELETE` tetap jalan; oniv
+mengulang dan menambah `DELETE` kedua; satu transaksi menghapus puluhan juta baris = lonjakan WAL / binlog, replika
+tertinggal, disk WAL bisa penuh, kunci baris lama, tenant lain di database itu melambat. Snapshot salin MOVE_DB yang
+berjam-jam menahan vacuum PostgreSQL (xmin) / undo MariaDB untuk seluruh node.
+
+## 2. Purge SHARED sebagai job di aplikasi
+
+### 2.1 Kontrak HTTP (dipoll seperti MOVE_DB)
+
+| Panggilan | Jawaban |
+| --- | --- |
+| `POST /tenants/{key}/purge` pertama | `202 ACCEPTED` `{status: PURGING, stage: ...}`; job dibuat dan dijalankan di thread library |
+| `POST` lagi selama berjalan | `202` dengan progres yang sama; **tidak** membuat job kedua (no-op) |
+| `GET /tenants/{key}/purge` | `200` `{status: PURGING / PURGED / FAILED, stage, tables: {nama: {deleted, done}}, rows, files_queued, files_pending, error, started_at, updated_at}` |
+| `POST` setelah `FAILED` | lanjut dari tabel yang belum selesai (resume), `202` |
+| `POST` / `GET` setelah selesai | `200 PURGED` (atau `ALREADY_PURGED` bila tenant sudah tidak terdaftar) |
+
+Pengaman 2.4.0 tetap: key aplikasi bukan ULID, `oniv_tenant_id` cocok, tenant `SUSPENDED` dengan
+`removal.purge_after` lewat. Dicek saat `POST` pertama dan lagi saat job mulai.
+
+Polling dipilih daripada callback: sama dengan MOVE_DB, oniv tidak perlu endpoint masuk baru dan kunci baru, dan aman
+bila oniv restart.
+
+### 2.2 Job di library
+
+Tabel `oniv_tenant_purge` di database utama aplikasi (dibuat library, DDL sama PG / MariaDB, seperti
+`oniv_tenant_move`): `tenant_key` PK, `oniv_tenant_id`, `stage` (`QUEUED` → `ARCHIVING` → `DELETING` → `DROPPING` →
+`DONE` / `FAILED`), `table_name` sekarang, `rows_deleted`, `error`, `started_at`, `updated_at`; plus
+`oniv_tenant_purge_table` (`tenant_key`, `table_name`, `rows_deleted`, `done`) untuk progres per tabel.
+
+Langkah:
+
+1. Kumpulkan file (2.4.1, `purgeFiles` → antrean `WAITING`), lalu arsip (§5, prod).
+2. DEDICATED / ISOLATED milik sendiri: **langsung tutup pool lalu DROP**, tanpa hapus baris (perbaikan temuan §1).
+3. SHARED: per tabel, anak dulu, hapus **per batch** dengan transaksi pendek:
+   - PostgreSQL: `DELETE FROM t WHERE ctid = ANY (ARRAY(SELECT ctid FROM t WHERE <filter tenant> LIMIT :n))`
+     (tidak butuh PK, tidak ada `DELETE .. LIMIT` di PG);
+   - MariaDB: `DELETE FROM t WHERE <filter tenant> LIMIT :n`.
+   - Tiap batch: `SET LOCAL statement_timeout` / `lock_timeout` (PG) atau `SET STATEMENT max_statement_time=..`
+     (MariaDB), lalu commit dan catat progres.
+4. Jeda antar batch (throttle):
+   - dasar: batch 5.000 baris, jeda 100 ms;
+   - adaptif: batch lebih dari 2 detik = ukuran batch dibagi dua (min. 500), cepat = naik lagi (maks. 5.000);
+   - opsional (bila role punya hak baca): PG `pg_stat_replication.replay_lag`, MariaDB `Seconds_Behind_Master` di atas
+     ambang (mis. 30 detik) = tunggu sampai turun. Nilai baku di library, override per lingkungan di Consul
+     `config/application,<profile>` (aturan 3.5 standar).
+5. Restart aplikasi: job `QUEUED` / `DELETING` dilanjutkan dari tabel yang belum `done` (baris yang sudah terhapus
+   tidak terhitung lagi; aman karena `DELETE` idempoten dan tenant `SUSPENDED` tidak menulis).
+6. Selesai: lepas antrean file (`release`), `seeder.purged`, `DONE`.
+7. Satu pelari per tenant di banyak instance: klaim baris `oniv_tenant_purge` dengan `SELECT .. FOR UPDATE SKIP LOCKED`
+   (pola sama dengan antrean file) dan `updated_at` sebagai heartbeat; macet lebih dari 10 menit = diambil instance
+   lain.
+
+Syarat indeks: tiap tabel di daftar PURGE wajib punya indeks yang diawali kolom filter tenant (mis. `company_id`),
+supaya `LIMIT n` tidak memindai seluruh tabel per batch. Library menyediakan cek (`TenantTables.missingTenantIndex`)
+yang dipakai test tiap aplikasi.
+
+Setelah purge besar di database bersama: ruang dipakai lagi oleh tenant lain lewat autovacuum (PG) / purge InnoDB;
+tidak memakai `VACUUM FULL` / `OPTIMIZE TABLE` (mengunci tabel). Ini alasan utama tenant besar sebaiknya DEDICATED
+(§3): DROP langsung mengembalikan disk.
+
+`TenantMoveService` tahap `CLEANING` memakai penghapus batch yang sama.
+
+### 2.3 Perubahan di oniv-account
+
+- Langkah `PURGE` di `ProvisioningRunner` dibuat seperti `moveDb`: baca status dulu (`GET`), `PURGING` =
+  `StepWaitingException` (job tetap `RUNNING`, bukan gagal), `PURGED` / `ALREADY_PURGED` = selesai dan hasilnya
+  (tabel, baris, file) disimpan di output job dan audit `PRODUCT_PURGED`, `FAILED` setelah dimulai percobaan ini =
+  gagal dengan pesan produk.
+- Aplikasi lama (2.4.x) menjawab `200` sinkron: tetap diterima sebagai selesai (kompatibel selama rollout).
+- Timeout baca purge kembali ke 30 detik (jawaban `202` cepat).
+- Konsol staff: progres purge (tabel sekarang, baris terhapus, file tertunda) di tab Penangguhan.
+
+## 3. Tenant besar ke DEDICATED
+
+Ukuran per tenant, diukur library lewat endpoint baru `GET /tenants/{key}/size` (dipanggil oniv mingguan di luar jam
+kerja, hasil disimpan di placement oniv dan tampil di konsol staff):
+
+| Tier / engine | Cara ukur |
+| --- | --- |
+| DEDICATED / ISOLATED, PG | `pg_database_size(db)` |
+| DEDICATED / ISOLATED, MariaDB | `SUM(data_length + index_length)` dari `information_schema.TABLES` per schema |
+| SHARED, PG | per tabel daftar COPY: `COUNT(*)` baris tenant (index-only scan pada indeks tenant) x (`pg_total_relation_size(t)` / `reltuples`) |
+| SHARED, MariaDB | `COUNT(*)` baris tenant x (`data_length + index_length`) / `TABLE_ROWS` |
+
+Ambang (usulan): **peringatan 10 GB**, **wajib DEDICATED 20 GB** atau tabel terbesar lebih dari 20 juta baris. oniv
+**memperingatkan dan meminta staff menjadwalkan pindah**, tidak memindah otomatis (pindah = jendela hanya-baca, lihat
+§4). Paket baru yang diperkirakan besar (Enterprise) dibuat langsung DEDICATED.
+
+Alasan: di DEDICATED purge = DROP (detik, disk kembali), pindah node = salin database utuh (§4.3), dan beban tenant
+besar tidak mengganggu tenant lain.
+
+## 4. MOVE_DB untuk tenant besar
+
+### 4.1 Salin bertahap yang bisa dilanjutkan (semua engine)
+
+Mengganti salin satu snapshot:
+
+1. **Salin awal, tenant tetap ACTIVE**: per tabel, keyset per PK (`WHERE pk > :last ORDER BY pk LIMIT 10000`), satu
+   transaksi pendek per chunk di asal dan tujuan; `last_pk` per tabel disimpan di `oniv_tenant_move_table` sehingga
+   gagal / restart = lanjut, bukan mulai dari nol. Tabel tanpa PK: wajib diberi PK di aplikasi (dicek test library).
+2. **Kejar perubahan** (§4.2 / §4.3).
+3. **Cutover**: tenant `READ_ONLY` (registry `MOVING`, perilaku sekarang) 1–5 menit: kejar sisa perubahan, cocokkan
+   jumlah baris per tabel, ganti placement di registry, buka lagi.
+4. **Bersihkan asal**: penghapus batch §2.2.
+
+### 4.2 PostgreSQL
+
+Rekomendasi: **logical replication PG16 dengan row filter** untuk asal SHARED, sesuai uraian thread ERP:
+
+- `CREATE PUBLICATION move_<tenant> FOR TABLE t1 WHERE (company_id = '<key>'), ...` lalu `CREATE SUBSCRIPTION` di
+  tujuan dengan `copy_data = true` (salin awal + kejar perubahan sekaligus, insert / update / delete).
+- Cutover: `READ_ONLY`, tunggu lag 0, cocokkan jumlah baris, ganti registry, `DROP SUBSCRIPTION` / publication.
+- Batasan yang harus ditangani:
+  - publication yang menerbitkan `UPDATE` / `DELETE` dengan row filter hanya boleh memakai kolom replica identity:
+    tabel yang PK-nya tidak memuat `company_id` perlu `REPLICA IDENTITY FULL` selama pindah (WAL lebih besar);
+  - row filter tidak boleh subquery: tabel yang tenantnya ditentukan lewat join (contoh ERP `onb_import_row`) tidak
+    bisa difilter. Tabel ini disalin lewat jalur §4.1 + salin ulang penuh saat cutover (harus kecil), atau diberi
+    kolom tenant;
+  - sequence tidak ikut direplikasi: `advanceSequences` di tujuan saat cutover (sudah ada);
+  - trigger aplikasi di tujuan: subscription berjalan sebagai `replica`, trigger biasa tidak menyala (sesuai kebutuhan).
+- Prasyarat prod: `wal_level = logical` (sekali restart node), role replikasi di Vault (`db-replicator[-<node>]`),
+  `max_replication_slots` / `max_wal_senders` cukup, slot dibuang setelah pindah (slot tertinggal = WAL menumpuk; library
+  wajib memantau dan menghapusnya saat gagal).
+- Asal DEDICATED: publication `FOR ALL TABLES` (tanpa filter), sama sekali tidak perlu daftar tabel aplikasi.
+- Cadangan tanpa replikasi: §4.1 + delta `modified_date` (kolom audit standar `BaseEntity`) + log hapus (§4.3).
+
+### 4.3 MariaDB (Salesman, CSA, DRC)
+
+MariaDB tidak punya replikasi logis dengan filter baris. Pilihan:
+
+| Opsi | Penilaian |
+| --- | --- |
+| CDC binlog (Debezium) | paling lengkap, tetapi butuh Kafka / Debezium server, binlog `ROW` + hak replikasi, dan operasional baru untuk tiga aplikasi kecil: terlalu berat |
+| Delta `modified_date` + trigger log hapus | generik di library, tetapi butuh trigger di setiap tabel tenant (dibuat library saat pindah) dan semua tabel punya `modified_date` yang selalu diisi; hard delete lewat SQL mentah tetap tertangkap trigger |
+| **Tenant besar wajib DEDICATED**, pindah database utuh | **direkomendasikan**: tenant besar tidak pernah perlu diekstrak dari database bersama |
+
+Rekomendasi MariaDB:
+
+- Tenant di atas ambang §3 dipindah ke DEDICATED **selagi masih kecil** (salin §4.1 + cutover `READ_ONLY` singkat cukup
+  cepat untuk ukuran di bawah ambang).
+- Pindah tenant DEDICATED antar node: salin bertahap §4.1 (keyset, bisa dilanjutkan) untuk salin awal, lalu delta
+  `modified_date` + log hapus (trigger `AFTER DELETE` ke `oniv_tenant_move_deleted` yang dipasang library hanya selama
+  pindah) saat cutover. `mariadb-dump --single-transaction` / `mariabackup` hanya cadangan manual staff (butuh akses
+  host, tidak cocok sebagai jalur library).
+- Debezium tidak dipakai.
+
+## 5. Arsip sebelum hapus (prod, prasyarat keras)
+
+Keputusan Zul: arsip 30 hari sebelum data dihapus, hanya prod. **Belum ada.** Purge prod **tidak boleh** berjalan sebelum
+arsip selesai:
+
+- library: properti `onevour.tenant.purge.archive.required` (baku `true` di profil prod lewat Consul
+  `config/application,prod`); tanpa arsip yang dikonfigurasi, `POST purge` = `409 ARCHIVE_REQUIRED`;
+- oniv: profil prod menolak start bila `app.provisioning.purge.enabled=true` tetapi `archive.enabled=false`.
+
+Rancangan:
+
+| Bagian | Isi |
+| --- | --- |
+| Kapan | tahap `ARCHIVING` job purge (§2.2), sebelum baris pertama dihapus; gagal = purge berhenti, tidak ada yang terhapus |
+| Isi | per tabel daftar PURGE: JSON Lines terkompresi gzip (`<tabel>.jsonl.gz`), dibaca keyset per chunk (tidak satu snapshot besar; tenant `SUSPENDED` tidak menulis) + `manifest.json`: aplikasi, tenant key, `oniv_tenant_id`, versi Flyway, jumlah baris dan SHA-256 per file, daftar file storage. DEDICATED boleh memakai format yang sama (satu jalur, bisa dipulihkan ke tier mana pun) |
+| File storage | antrean file 2.4.1 ditambah tahap salin: objek disalin (server-side copy) ke bucket arsip, baru objek asal dihapus |
+| Penyimpanan | bucket arsip terpisah (Contabo S3), prefix `<app>/<tenant_key>/<tanggal>/`; akses hanya role arsip library; tidak bisa dibaca aplikasi biasa |
+| Enkripsi | client-side AES-256-GCM per arsip; data key dibungkus Vault transit `oniv-archive` (key disimpan terbungkus di manifest); tanpa Vault tidak bisa dibuka |
+| Verifikasi | setelah unggah: jumlah baris dan hash dicocokkan dengan sumber; baru lanjut ke `DELETING` |
+| Kedaluwarsa | 30 hari: oniv mencatat arsip (`acc_tenant_archive`: produk, tenant, lokasi, `expires_at`) dan job harian menghapus arsip lewat tanggal; lifecycle bucket 35 hari sebagai pengaman kedua |
+| Pulihkan | prosedur staff (PLATFORM_ADMIN + approver kedua, sama dengan purge prod): buat tenant baru di database (DEDICATED disarankan), migrasi ke versi Flyway manifest, loader library mengimpor JSON Lines per tabel (urutan induk dulu), salin balik file storage, oniv membuat ulang produk dan registry. Diuji di dev tiap rilis library |
+
+Retensi oniv tetap 90 hari tunggu + 30 hari arsip setelah purge.
+
+## 6. Rollout
+
+| Versi library | Isi |
+| --- | --- |
+| **2.5.0** | purge async (`202` + `GET` status, job resume, satu pelari), hapus batch + throttle (dipakai juga `CLEANING`), DEDICATED langsung DROP, `GET /size`, cek indeks tenant, arsip + pengaman prod |
+| **2.6.0** | MOVE_DB bertahap bisa dilanjutkan (keyset + progres), PG logical replication untuk asal SHARED / DEDICATED, MariaDB delta + log hapus |
+
+Pekerjaan per aplikasi (semua naik versi bersamaan, aturan 4.2 standar):
+
+| Aplikasi | 2.5.0 | 2.6.0 |
+| --- | --- | --- |
+| ERP (thread ERP) | indeks tenant di 338 tabel PURGE dicek; `onb_import_row` (filter subquery) diberi kolom tenant atau ditandai "salin penuh saat cutover"; loader arsip diuji | daftar tabel tanpa PK / `modified_date`; replica identity untuk tabel yang PK-nya tanpa `company_id` |
+| HR | indeks `company_id` di semua tabel PURGE; RLS: job library memakai `app.bypass_rls` seperti mover | sama, PG |
+| Salesman, CSA, DRC | indeks `company_id(, site_id)`; tabel tanpa PK diberi PK | `modified_date` di semua tabel tenant (MariaDB delta) |
+| oniv-account | `PURGE` dipoll, timeout 30 detik, progres di konsol, ukuran tenant + peringatan ambang, arsip (`acc_tenant_archive`, job kedaluwarsa), pengaman prod | pindah tenant besar dari konsol, pantau slot replikasi |
+
+Test:
+
+- library unit: job purge (resume setelah restart, satu pelari, no-op saat berjalan, throttle mengecil saat batch
+  lambat), DEDICATED tanpa hapus baris, arsip (manifest, hash, gagal = tidak ada yang terhapus);
+- IT PG16 dan MariaDB 10.6 dengan tenant besar buatan (`generate_series` / `INSERT .. SELECT`, mis. 5 juta baris,
+  ~2 GB) di database bersama dengan tenant kedua yang terus menulis: ukur lama batch, kunci terlama, p95 query tenant
+  kedua (target: naik kurang dari 20%), tidak ada transaksi lebih dari beberapa detik;
+- uji beban sekali di staging dengan ukuran mendekati prod (60 GB) sebelum purge prod pertama, dengan replika aktif:
+  ukur lag replika dan pertumbuhan WAL / binlog;
+- pulihkan arsip end-to-end di dev (purge → pulihkan → jumlah baris dan file sama).
+
+## 7. Pertanyaan untuk Zul (dengan rekomendasi)
+
+1. **Ambang tenant besar?** Rekomendasi: peringatan 10 GB, wajib DEDICATED 20 GB atau 20 juta baris di satu tabel.
+2. **oniv memindah otomatis atau hanya memperingatkan?** Rekomendasi: memperingatkan; staff menjadwalkan pindah
+   (ada jendela hanya-baca singkat yang perlu dikabarkan ke pelanggan).
+3. **Purge besar boleh jalan kapan saja?** Rekomendasi: ya, dengan throttle; jam kerja tetap aman. Jendela malam
+   hanya opsi config bila nanti terbukti mengganggu.
+4. **Jendela hanya-baca saat cutover pindah DB berapa lama yang diterima?** Rekomendasi: maks. 5 menit, di luar jam
+   kerja site.
+5. **Nyalakan `wal_level=logical` di node PG prod (sekali restart)?** Rekomendasi: ya, dijadwalkan bersama
+   pemeliharaan berikutnya; tanpa itu pindah tenant besar PG memakai cadangan delta `modified_date`.
+6. **MariaDB: tenant besar wajib DEDICATED, tanpa Debezium?** Rekomendasi: ya.
+7. **Arsip: format JSON Lines + manifest di bucket arsip terenkripsi Vault, 30 hari, lalu hapus otomatis?**
+   Rekomendasi: ya; pulihkan hanya lewat prosedur staff dengan approver kedua.
+8. **Paket Enterprise dibuat langsung DEDICATED?** Rekomendasi: ya.
