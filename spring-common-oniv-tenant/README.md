@@ -214,7 +214,9 @@ di-override menjawab 404 dengan `"error": "NOT_IMPLEMENTED"`.
 | `statusChanged(...)` | suspend / resume | registry sudah berubah; mis. cabut sesi login |
 | `siteTenantKey(parent, request)` | `POST /tenants/{id}/sites` | aplikasi per site: site = tenant baru di database company |
 | `addSite`, `updateSite`, `siteStatus` | endpoint site | site tambahan, perubahan site, status site |
-| `createUser`, `userActive` | endpoint user | user anggota dari oniv |
+| `createUser`, `userActive` | endpoint user | user anggota dari oniv. 2.6.0: `ProvisionUserRequest` opsional `external_id` (kode bisnis cabang, unik per site), `previous_account_id` / `previous_login` (akun MANAGED lama setelah pindah site, fallback MOVE_USER: tautkan data lama) |
+| `moveUser(ds, tenant, previousAccountId, request)` | `POST /tenants/{id}/users/{previousAccountId}/move` (2.6.0, MOVE_USER) | akun MANAGED pindah site = akun baru: tautkan user lama ke `account_id` baru; idempoten (previous, baru); balikan `user_id`. Bawaan **501**: oniv menjalankan fallback CREATE_USER + deactivate |
+| `updateUser(ds, tenant, accountId, request)` | `PUT /tenants/{id}/users/{accountId}` (2.6.0, UPDATE_USER) | `external_id` / nama berubah; `login` hanya informasi. Bawaan **501**: oniv mencatat unsupported |
 
 Semua hook untuk tenant yang sudah dikenal berjalan di dalam `TenantContext` tenant itu, dan `DataSource` yang
 diberikan adalah database tenant itu.
@@ -288,6 +290,8 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | POST | `/tenants/{id}/users` | 200 `{user_id}` |
 | POST | `/tenants/{id}/users/{accountId}/deactivate` | 204 |
 | POST | `/tenants/{id}/users/{accountId}/activate` | 204 |
+| POST | `/tenants/{id}/users/{previousAccountId}/move` | (2.6.0) 200 `{user_id}`; body `{tenant_id, site_id, site_code, previous_account_id, previous_login, account_id, login, external_id, name, account_type}`; 400 tanpa `account_id` / akun sama / `previous_account_id` beda path; 501 bila aplikasi belum mendukung |
+| PUT | `/tenants/{id}/users/{accountId}` | (2.6.0) 204; body `{tenant_id, account_id, login, external_id, name}`; 400 bila `account_id` beda path; 501 bila aplikasi belum mendukung |
 
 Alur `POST /tenants`:
 
@@ -297,7 +301,9 @@ Alur `POST /tenants`:
 3. `TenantSchema.migrate`, lalu `TenantSeeder.seed`.
 4. oniv-account mencatat hasilnya di registry. Sampai saat itu library menyimpan tenant sementara di cache.
 
-Respons gagal berbentuk `{"message": "..."}` dengan status dari `TenantDatabaseException`.
+Respons gagal berbentuk `{"message": "..."}` dengan status dari `TenantDatabaseException`. Rute pengguna (create,
+move, update, activate, deactivate) menjawab 409 selama tenant maintenance pindah database (registry MOVING); oniv
+mengulang job setelahnya.
 
 ## Pindah database
 

@@ -12,6 +12,8 @@ import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSuspendRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionMoveUserRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUpdateUserRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.TenantStatusResult;
@@ -187,6 +189,36 @@ public class TenantProvisioningService {
     public void userActive(String id, String accountId, boolean active) {
         RoutedTenant tenant = writable(require(id));
         within(tenant, () -> seeder.userActive(routing.dataSource(tenant), tenant, accountId, active));
+    }
+
+    /** MOVE_USER: akun lama di path; body wajib account_id baru yang berbeda */
+    public ProvisionUserResult moveUser(String id, String previousAccountId, ProvisionMoveUserRequest request) {
+        if (request == null || blank(request.getAccountId())) throw new TenantDatabaseException(400, "account_id wajib diisi");
+        if (!blank(request.getPreviousAccountId()) && !request.getPreviousAccountId().equals(previousAccountId)) {
+            throw new TenantDatabaseException(400, "previous_account_id body tidak sama dengan path");
+        }
+        if (request.getAccountId().equals(previousAccountId)) {
+            throw new TenantDatabaseException(400, "account_id baru sama dengan previous_account_id");
+        }
+        request.setPreviousAccountId(previousAccountId);
+        RoutedTenant tenant = writable(require(id));
+        return TenantContext.call(tenant.getTenantKey(),
+                () -> seeder.moveUser(routing.dataSource(tenant), tenant, previousAccountId, request));
+    }
+
+    /** UPDATE_USER: account_id body (bila ada) wajib sama dengan path */
+    public void updateUser(String id, String accountId, ProvisionUpdateUserRequest request) {
+        if (request == null) throw new TenantDatabaseException(400, "body wajib diisi");
+        if (!blank(request.getAccountId()) && !request.getAccountId().equals(accountId)) {
+            throw new TenantDatabaseException(400, "account_id body tidak sama dengan path");
+        }
+        request.setAccountId(accountId);
+        RoutedTenant tenant = writable(require(id));
+        within(tenant, () -> seeder.updateUser(routing.dataSource(tenant), tenant, accountId, request));
+    }
+
+    private static boolean blank(String value) {
+        return value == null || value.trim().isEmpty();
     }
 
     /** tenant sedang pindah DB = maintenance: 409 supaya oniv mengulang job setelah pindah selesai */

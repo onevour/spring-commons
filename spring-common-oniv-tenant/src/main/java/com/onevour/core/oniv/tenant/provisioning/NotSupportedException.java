@@ -11,6 +11,11 @@ public class NotSupportedException extends TenantDatabaseException {
     public static final String ERROR = "NOT_IMPLEMENTED";
 
     public NotSupportedException(String feature) {
-        super(404, feature + " not implemented di aplikasi ini");
+        this(feature, 404);
+    }
+
+    /** @param status 404 (baku) atau 501 (rute 2.6.0 yang punya fallback di oniv-account: MOVE_USER, UPDATE_USER) */
+    public NotSupportedException(String feature, int status) {
+        super(status, feature + " not implemented di aplikasi ini");
     }
 }

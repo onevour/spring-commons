@@ -14,6 +14,8 @@ import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSuspendRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionMoveUserRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUpdateUserRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.TenantSizeResult;
@@ -262,6 +264,25 @@ public class ProvisioningController {
                                           @PathVariable("id") String id, @RequestBody ProvisionUserRequest request) {
         guard.check(key);
         return service.createUser(id, request);
+    }
+
+    /** MOVE_USER (2.6.0): 200 {user_id}; 501 bila aplikasi belum mendukung (oniv menjalankan fallback) */
+    @PostMapping("/tenants/{id}/users/{previousAccountId}/move")
+    public ProvisionUserResult moveUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                        @PathVariable("id") String id, @PathVariable("previousAccountId") String previousAccountId,
+                                        @RequestBody(required = false) ProvisionMoveUserRequest request) {
+        guard.check(key);
+        return service.moveUser(id, previousAccountId, request);
+    }
+
+    /** UPDATE_USER (2.6.0): 204; 501 bila aplikasi belum mendukung */
+    @PutMapping("/tenants/{id}/users/{accountId}")
+    public ResponseEntity<Void> updateUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                           @PathVariable("id") String id, @PathVariable("accountId") String accountId,
+                                           @RequestBody(required = false) ProvisionUpdateUserRequest request) {
+        guard.check(key);
+        service.updateUser(id, accountId, request);
+        return ResponseEntity.noContent().build();
     }
 
     @PostMapping("/tenants/{id}/users/{accountId}/deactivate")
