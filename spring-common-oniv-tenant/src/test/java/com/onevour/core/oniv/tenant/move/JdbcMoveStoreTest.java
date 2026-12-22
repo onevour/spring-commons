@@ -69,4 +69,29 @@ class JdbcMoveStoreTest {
         assertThat(store.tables("4-A")).isEmpty();
         assertThat(TenantTables.LIBRARY_TABLES).contains(JdbcMoveStore.TABLES, TriggerChangeCapture.LOG);
     }
+
+    @Test
+    void shouldGiveMoveToOneOwnerUntilHeartbeatIsStale() {
+        JdbcMoveStore store = new JdbcMoveStore(database());
+        store.save(MoveRecord.startOnline("4-A", source, target, 10));
+
+        boolean first = store.claim("4-A", "a", 100, 100 - 120_000);
+        boolean second = store.claim("4-A", "b", 150, 150 - 120_000);
+        boolean beat = store.heartbeat("4-A", "a", 200);
+        boolean stolen = store.claim("4-A", "b", 200 + 120_001, 200 + 1);
+        boolean lost = store.heartbeat("4-A", "a", 200 + 120_002);
+        store.unclaim("4-A", "a");
+        boolean kept = !store.claim("4-A", "a", 200 + 120_003, 200);
+        store.unclaim("4-A", "b");
+        boolean free = store.claim("4-A", "a", 200 + 120_004, 0);
+
+        assertThat(store.claims()).isTrue();
+        assertThat(first).isTrue();
+        assertThat(second).isFalse();
+        assertThat(beat).isTrue();
+        assertThat(stolen).isTrue();
+        assertThat(lost).isFalse();
+        assertThat(kept).isTrue();
+        assertThat(free).isTrue();
+    }
 }

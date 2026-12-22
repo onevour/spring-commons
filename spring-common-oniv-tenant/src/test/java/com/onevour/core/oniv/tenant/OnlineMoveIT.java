@@ -70,6 +70,7 @@ class OnlineMoveIT {
 
     private final List<HikariDataSource> opened = new CopyOnWriteArrayList<>();
     private final List<ExecutorService> executors = new CopyOnWriteArrayList<>();
+    private final List<TenantMoveService> services = new CopyOnWriteArrayList<>();
 
     static Stream<String> servers() {
         return Stream.of("ONLINE_MOVE_IT_PG_URL", "ONLINE_MOVE_IT_MARIADB_URL");
@@ -77,6 +78,7 @@ class OnlineMoveIT {
 
     @AfterEach
     void close() {
+        services.forEach(TenantMoveService::shutdown);
         executors.forEach(ExecutorService::shutdownNow);
         opened.forEach(HikariDataSource::close);
     }
@@ -146,8 +148,10 @@ class OnlineMoveIT {
         dying.move(f.tenant.get(), f.payload(), true);
         assertThat(stuck.await(60, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         long before = f.store.tables(A).stream().mapToLong(MoveTableProgress::getRowsCopied).sum();
+        // ** instance mati: heartbeat berhenti; instance baru menunggu klaim basi lalu mengambil alih
+        dying.shutdown();
 
-        // Act: instance baru start, recover melanjutkan SYNCING
+        // Act: instance baru start (klaim masih segar = dilewati), cek berkala mengambil alih setelah basi
         f.service.recover();
         await(() -> TenantMoveService.READY.equals(f.status()), Duration.ofSeconds(120), "READY setelah restart");
         long copied = f.record().getRowsCopied();
@@ -278,6 +282,8 @@ class OnlineMoveIT {
         f.engine = f.postgres ? Engine.POSTGRESQL : Engine.MARIADB;
         limits.setSyncPoll(Duration.ofMillis(100));
         limits.setRecheck(Duration.ofMillis(500));
+        limits.setOwnerStale(Duration.ofSeconds(2));
+        limits.setOwnerHeartbeat(Duration.ofMillis(200));
         f.limits = limits;
         try (HikariDataSource admin = pool(url, null)) {
             for (String name : new String[]{"om_source", "om_target", "om_main"}) recreate(admin, name);
@@ -358,9 +364,11 @@ class OnlineMoveIT {
                     return new ArrayList<>(tables);
                 }
             };
-            return new TenantMoveService(routing, catalog, pools, mock(TenantDatabaseCreator.class), mock(TenantSchema.class),
-                    new TenantRows(engine.getDialect(), mover), store, executor,
+            TenantMoveService created = new TenantMoveService(routing, catalog, pools, mock(TenantDatabaseCreator.class),
+                    mock(TenantSchema.class), new TenantRows(engine.getDialect(), mover), store, executor,
                     duration -> Thread.sleep(Math.min(duration.toMillis(), 100)), Clock.systemUTC(), capture, limits);
+            services.add(created);
+            return created;
         }
 
         Map<String, Object> payload() {

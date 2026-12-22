@@ -480,6 +480,81 @@ class TenantMoveServiceTest {
     }
 
     @Test
+    void shouldResumeSyncingOnOneInstanceOnlyAndTakeOverWhenOwnerHeartbeatIsStale() {
+        // Arrange: SYNCING; dua instance berbagi store, executor masing-masing ditahan
+        MoveRecord record = MoveRecord.startOnline("4-A", source, target, 1);
+        record.setSynced(true);
+        store.save(record);
+        store.saveTable("4-A", MoveTableProgress.of("orders", 0, MoveTableProgress.Mode.KEYSET));
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        onivCutsOverWhenReady();
+        List<Runnable> first = new ArrayList<>();
+        List<Runnable> second = new ArrayList<>();
+        TenantMoveService a = instance(first::add);
+        TenantMoveService b = instance(second::add);
+
+        // Act: instance lain hidup memegang klaim, lalu keduanya start
+        store.claim("4-A", "instance-hidup", clock.millis(), 0);
+        a.recover();
+        b.recover();
+        first.forEach(Runnable::run);
+        second.forEach(Runnable::run);
+
+        // Assert: tidak ada yang melanjutkan selama pemilik hidup
+        assertThat(events).doesNotContain("capture start n1-shared/csa_shared");
+        assertThat(store.find("4-A").get().getStage()).isEqualTo(MoveStage.SYNCING);
+
+        // Act: pemilik mati (heartbeat basi), kedua instance menjalankan cek berkala
+        clock.advance(java.time.Duration.ofMinutes(3));
+        first.clear();
+        second.clear();
+        a.tick();
+        b.tick();
+        first.forEach(Runnable::run);
+        second.forEach(Runnable::run);
+
+        // Assert: hanya satu instance yang mengambil alih dan menyelesaikan
+        assertThat(first.size() + second.size()).isEqualTo(1);
+        assertThat(events.stream().filter("capture start n1-shared/csa_shared"::equals).count()).isEqualTo(1);
+        assertThat(store.find("4-A").get().getStage()).isEqualTo(MoveStage.DONE);
+        assertThat(store.owners.get("4-A")[0]).isNull();
+        a.shutdown();
+        b.shutdown();
+    }
+
+    @Test
+    void shouldStopWithoutChangingStageWhenClaimIsTakenOver() {
+        // Arrange: instance ini menyalin; di tengah salin instance lain mengambil klaim (heartbeat dianggap basi)
+        MoveRecord record = MoveRecord.startOnline("4-A", source, target, 1);
+        store.save(record);
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        onSleep.add(duration -> {
+            if (store.find("4-A").get().getStage() == MoveStage.SYNCING) {
+                store.claim("4-A", "instance-lain", clock.millis(), Long.MAX_VALUE);
+                online.tick();
+            }
+        });
+
+        // Act
+        online.recover();
+
+        // Assert: tahap tetap SYNCING, penangkap tidak dilepas, klaim tetap milik instance lain
+        assertThat(store.find("4-A").get().getStage()).isEqualTo(MoveStage.SYNCING);
+        assertThat(events).doesNotContain("capture stop n1-shared/csa_shared");
+        assertThat(store.owners.get("4-A")[0]).isEqualTo("instance-lain");
+        online.shutdown();
+    }
+
+    private TenantMoveService instance(java.util.concurrent.Executor executor) {
+        return new TenantMoveService(routing, catalog, pools, creator, schema, onlineRows, store, executor, duration -> {
+            clock.advance(duration);
+            new ArrayList<>(onSleep).forEach(each -> each.accept(duration));
+        }, clock, capture, new MoveLimits());
+    }
+
+    @Test
     void shouldRefuseOnlineMoveWithoutChangeCapture() {
         TenantDatabaseException e = catchThrowableOfType(() -> service.move(tenant(source, null), payload(target), true),
                 TenantDatabaseException.class);
@@ -490,6 +565,36 @@ class TenantMoveServiceTest {
     static class InMemoryStore implements MoveStore {
         final Map<String, MoveRecord> records = new LinkedHashMap<>();
         final Map<String, Map<String, MoveTableProgress>> tables = new LinkedHashMap<>();
+        /** tenant -> {pemilik, heartbeat} */
+        final Map<String, Object[]> owners = new LinkedHashMap<>();
+
+        @Override
+        public boolean claims() {
+            return true;
+        }
+
+        @Override
+        public synchronized boolean claim(String tenantKey, String owner, long now, long staleBefore) {
+            if (!records.containsKey(tenantKey)) return false;
+            Object[] current = owners.get(tenantKey);
+            if (current != null && current[0] != null && !current[0].equals(owner) && (long) current[1] >= staleBefore) return false;
+            owners.put(tenantKey, new Object[]{owner, now});
+            return true;
+        }
+
+        @Override
+        public synchronized boolean heartbeat(String tenantKey, String owner, long now) {
+            Object[] current = owners.get(tenantKey);
+            if (current == null || !owner.equals(current[0])) return false;
+            current[1] = now;
+            return true;
+        }
+
+        @Override
+        public synchronized void unclaim(String tenantKey, String owner) {
+            Object[] current = owners.get(tenantKey);
+            if (current != null && owner.equals(current[0])) current[0] = null;
+        }
 
         @Override
         public List<MoveTableProgress> tables(String tenantKey) {

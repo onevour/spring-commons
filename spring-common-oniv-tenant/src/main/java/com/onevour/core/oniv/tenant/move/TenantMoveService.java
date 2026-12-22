@@ -24,7 +24,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Pindah DB satu tenant, sama di semua aplikasi. oniv-account mencatat MOVING di registry lalu memanggil POST move;
@@ -53,6 +60,12 @@ import java.util.concurrent.Executor;
  * Restart: SYNCING lanjut dari progres per tabel (trigger yang hilang dipasang lagi, tabelnya disalin ulang), CUTOVER
  * diulang. Gagal sebelum SWITCHING = penangkap dilepas, salinan di tujuan dihapus, FAILED; tenant tetap di asal.
  * Aplikasi tidak boleh deploy migrasi skema selama tenant {@link #isSyncing}.
+ * <p>
+ * Banyak instance: setiap pekerjaan pindah dijalankan satu pemilik ({@link MoveStore#claim}, seperti purge). Pemilik
+ * mengirim heartbeat tiap {@link MoveLimits#getOwnerHeartbeat()}; heartbeat lebih tua dari
+ * {@link MoveLimits#getOwnerStale()} = pemilik mati, pindah diambil alih instance lain (saat start atau cek berkala).
+ * Instance yang kehilangan klaim berhenti tanpa mengubah tahap. GET status dan POST cutover bisa di instance mana saja
+ * (dibaca / ditulis di store).
  */
 @Slf4j
 public class TenantMoveService {
@@ -93,6 +106,24 @@ public class TenantMoveService {
     private final ChangeCapture capture;
     private final MoveLimits limits;
 
+    /** pemilik pekerjaan pindah di store: satu per instance aplikasi */
+    private final String instance = UUID.randomUUID().toString();
+
+    /** pekerjaan yang dijalankan instance ini; false = klaim hilang (diambil instance lain), berhenti di cek berikut */
+    private final Map<String, Boolean> owned = new ConcurrentHashMap<>();
+
+    /** pekerjaan yang menunggu di executor */
+    private final Set<String> queued = ConcurrentHashMap.newKeySet();
+
+    private volatile ScheduledExecutorService ticker;
+
+    /** klaim pindah hilang: instance lain sudah mengambil alih, instance ini berhenti tanpa mengubah tahap */
+    static final class OwnershipLost extends RuntimeException {
+        OwnershipLost(String tenantKey) {
+            super("pindah DB tenant " + tenantKey + " diambil alih instance lain");
+        }
+    }
+
     public TenantMoveService(TenantRouting routing, NodeCatalog catalog, TenantPools pools, TenantDatabaseCreator creator,
                              TenantSchema schema, TenantRows mover, MoveStore store, Executor executor,
                              Sleeper sleeper, Clock clock) {
@@ -123,20 +154,109 @@ public class TenantMoveService {
      */
     public void recover() {
         for (MoveRecord record : store.failedOnline(clock.millis() - CLEANUP_WINDOW.toMillis())) {
-            executor.execute(() -> release(record));
+            dispatch(record.getTenantKey(), r -> r.isOnline() && r.getStage() == MoveStage.FAILED, this::release);
         }
         for (MoveRecord record : store.running()) {
-            if (record.getStage() == MoveStage.READ_ONLY || record.getStage() == MoveStage.COPYING) {
-                log.warn("pindah DB tenant {} terputus saat {}: dibatalkan", record.getTenantKey(), record.getStage());
-                executor.execute(() -> abandon(record, "terputus saat " + record.getStage() + " (aplikasi restart)"));
-            } else if (record.getStage() == MoveStage.SYNCING || record.getStage() == MoveStage.CUTOVER) {
-                log.info("pindah DB online tenant {} dilanjutkan dari {}", record.getTenantKey(), record.getStage());
-                executor.execute(() -> runOnline(record));
-            } else {
-                log.info("pindah DB tenant {} dilanjutkan dari {}", record.getTenantKey(), record.getStage());
-                executor.execute(() -> finish(record));
+            dispatch(record.getTenantKey(), r -> r.getStage().isRunning(), this::resume);
+        }
+        startTicker();
+    }
+
+    /** lanjutkan pindah yang terputus sesuai tahapnya (instance ini sudah pemiliknya) */
+    private void resume(MoveRecord record) {
+        if (record.getStage() == MoveStage.READ_ONLY || record.getStage() == MoveStage.COPYING) {
+            log.warn("pindah DB tenant {} terputus saat {}: dibatalkan", record.getTenantKey(), record.getStage());
+            abandon(record, "terputus saat " + record.getStage() + " (aplikasi restart)");
+        } else if (record.getStage() == MoveStage.SYNCING || record.getStage() == MoveStage.CUTOVER) {
+            log.info("pindah DB online tenant {} dilanjutkan dari {} (instance {})", record.getTenantKey(), record.getStage(), instance);
+            runOnline(record);
+        } else {
+            log.info("pindah DB tenant {} dilanjutkan dari {} (instance {})", record.getTenantKey(), record.getStage(), instance);
+            finish(record);
+        }
+    }
+
+    /**
+     * jalankan pekerjaan pindah di executor sebagai pemilik tunggal: klaim di store saat mulai, catatan dibaca ulang
+     * (bisa sudah selesai di instance lain), klaim dilepas setelah selesai. Klaim gagal = pindah dijalankan instance
+     * lain yang masih hidup: dilewati.
+     */
+    private void dispatch(String key, Predicate<MoveRecord> still, Consumer<MoveRecord> task) {
+        if (!queued.add(key)) return;
+        executor.execute(() -> {
+            queued.remove(key);
+            if (owned.containsKey(key)) return;
+            long now = clock.millis();
+            if (!store.claim(key, instance, now, now - limits.getOwnerStale().toMillis())) {
+                log.info("pindah DB tenant {} dijalankan instance lain: dilewati", key);
+                return;
+            }
+            owned.put(key, Boolean.TRUE);
+            try {
+                store.find(key).filter(still).ifPresent(task);
+            } catch (OwnershipLost e) {
+                log.warn("{}: instance {} berhenti", e.getMessage(), instance);
+            } finally {
+                owned.remove(key);
+                store.unclaim(key, instance);
+            }
+        });
+    }
+
+    /**
+     * heartbeat pekerjaan milik instance ini, lalu ambil alih pindah yang pemiliknya mati (bila instance ini sedang
+     * tidak menjalankan pindah lain). Dipanggil berkala.
+     */
+    void tick() {
+        long now = clock.millis();
+        for (Map.Entry<String, Boolean> each : owned.entrySet()) {
+            if (each.getValue() && !store.heartbeat(each.getKey(), instance, now)) {
+                each.setValue(Boolean.FALSE);
+                log.warn("klaim pindah DB tenant {} hilang (instance {}): berhenti di cek berikut", each.getKey(), instance);
             }
         }
+        if (!store.claims() || !owned.isEmpty() || !queued.isEmpty()) return;
+        for (MoveRecord record : store.running()) {
+            String key = record.getTenantKey();
+            // ** klaim dulu: hanya pemilik mati (heartbeat basi) atau tanpa pemilik yang diambil
+            if (store.claim(key, instance, now, now - limits.getOwnerStale().toMillis())) {
+                log.warn("pindah DB tenant {} tanpa pemilik hidup: diambil alih instance {}", key, instance);
+                dispatch(key, r -> r.getStage().isRunning(), this::resume);
+                return;
+            }
+        }
+    }
+
+    private void startTicker() {
+        if (ticker != null) return;
+        synchronized (this) {
+            if (ticker != null) return;
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "tenant-move-heartbeat");
+                thread.setDaemon(true);
+                return thread;
+            });
+            long period = Math.max(1, limits.getOwnerHeartbeat().toMillis());
+            scheduler.scheduleWithFixedDelay(() -> {
+                try {
+                    tick();
+                } catch (RuntimeException e) {
+                    log.warn("heartbeat pindah DB gagal: {}", e.getMessage());
+                }
+            }, period, period, TimeUnit.MILLISECONDS);
+            ticker = scheduler;
+        }
+    }
+
+    /** hentikan heartbeat (aplikasi berhenti); pekerjaan pindah diambil alih instance lain setelah klaim basi */
+    public void shutdown() {
+        ScheduledExecutorService scheduler = ticker;
+        if (scheduler != null) scheduler.shutdownNow();
+    }
+
+    /** klaim hilang = berhenti (instance lain sudah menjalankan pindah ini) */
+    private void checkOwner(String key) {
+        if (Boolean.FALSE.equals(owned.get(key))) throw new OwnershipLost(key);
     }
 
     /**
@@ -186,14 +306,22 @@ public class TenantMoveService {
             MoveRecord record = MoveRecord.startOnline(tenant.getTenantKey(), source, target, clock.millis());
             store.clearTables(tenant.getTenantKey());
             store.save(record);
+            claimNew(tenant.getTenantKey());
             log.info("pindah DB online tenant {}: {} -> {}", tenant.getTenantKey(), source.poolKey(), target.poolKey());
-            executor.execute(() -> runOnline(record));
+            dispatch(tenant.getTenantKey(), r -> r.getStage() == MoveStage.SYNCING, this::runOnline);
             return;
         }
         MoveRecord record = MoveRecord.start(tenant.getTenantKey(), source, target, clock.millis());
         store.save(record);
+        claimNew(tenant.getTenantKey());
         log.info("pindah DB tenant {}: {} -> {}", tenant.getTenantKey(), source.poolKey(), target.poolKey());
-        executor.execute(() -> run(record));
+        dispatch(tenant.getTenantKey(), r -> r.getStage() == MoveStage.READ_ONLY, this::run);
+    }
+
+    /** pindah baru: tidak ada pindah berjalan, jadi sisa klaim lama (pindah selesai) diambil paksa */
+    private void claimNew(String key) {
+        store.claim(key, instance, clock.millis(), Long.MAX_VALUE);
+        startTicker();
     }
 
     /**
@@ -274,6 +402,8 @@ public class TenantMoveService {
             Thread.currentThread().interrupt();
             abandon(record, "dibatalkan");
             return;
+        } catch (OwnershipLost e) {
+            throw e;
         } catch (RuntimeException e) {
             log.error("pindah DB tenant {} gagal saat {}", record.getTenantKey(), record.getStage(), e);
             abandon(record, shorten(e.getMessage()));
@@ -316,6 +446,8 @@ public class TenantMoveService {
             Thread.currentThread().interrupt();
             abandon(record, "dibatalkan");
             return;
+        } catch (OwnershipLost e) {
+            throw e;
         } catch (RuntimeException e) {
             log.error("pindah DB online tenant {} gagal saat {}", key, record.getStage(), e);
             abandon(record, shorten(e.getMessage()));
@@ -344,6 +476,7 @@ public class TenantMoveService {
         long warnedAt = -1;
         long roundsAtSync = record.getRounds();
         while (true) {
+            checkOwner(key);
             MoveStage stage = store.find(key).map(MoveRecord::getStage).orElse(MoveStage.FAILED);
             if (stage == MoveStage.CUTOVER) return true;
             if (stage != MoveStage.SYNCING) {
@@ -445,6 +578,7 @@ public class TenantMoveService {
         TenantRows.CutoverGuard guard = new TenantRows.CutoverGuard() {
             @Override
             public void checkpoint() {
+                checkOwner(key);
                 if (clock.millis() > deadline) {
                     throw new IllegalStateException("cutover melewati batas maintenance " + limits.getCutoverLimit().getSeconds()
                             + " detik: dibatalkan, tenant tetap di asal");
@@ -480,6 +614,7 @@ public class TenantMoveService {
             if (table.getMode() == MoveTableProgress.Mode.KEYSET) keyset.add(table.getTableName());
         }
         return changes -> {
+            checkOwner(key);
             Map<String, List<List<Object>>> wanted = new LinkedHashMap<>();
             for (Map.Entry<String, List<List<Object>>> e : changes.entrySet()) {
                 if (keyset.contains(e.getKey())) wanted.put(e.getKey(), e.getValue());
@@ -499,6 +634,7 @@ public class TenantMoveService {
 
             @Override
             public void save(MoveTableProgress progress) {
+                checkOwner(key);
                 store.saveTable(key, progress);
                 long rows = 0;
                 int done = 0;
@@ -544,6 +680,8 @@ public class TenantMoveService {
             log.info("pindah DB tenant {} selesai: {}", record.getTenantKey(), record.target().poolKey());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (OwnershipLost e) {
+            throw e;
         } catch (RuntimeException e) {
             // ** registry sudah di tujuan: tenant tetap dipakai, hanya pembersihan asal yang tertunda (dicoba saat restart)
             log.error("pembersihan asal pindah DB tenant {} gagal", record.getTenantKey(), e);
@@ -559,6 +697,7 @@ public class TenantMoveService {
         String target = record.target().poolKey();
         long deadline = clock.millis() + SWITCH_TIMEOUT.toMillis();
         while (true) {
+            checkOwner(record.getTenantKey());
             Optional<RoutedTenant> fresh = routing.evict(record.getTenantKey());
             if (fresh.isEmpty()) {
                 abandon(record, "tenant tidak ada di registry");
@@ -584,6 +723,7 @@ public class TenantMoveService {
 
     /** tenant tetap di asal; penangkap dilepas (pindah online), salinan di tujuan dihapus */
     private void abandon(MoveRecord record, String error) {
+        checkOwner(record.getTenantKey());
         if (record.isOnline()) release(record);
         try {
             routing.find(record.getTenantKey()).ifPresent(tenant -> mover.remove(pools.get(record.target()), tenant));
@@ -596,6 +736,7 @@ public class TenantMoveService {
     }
 
     private void stage(MoveRecord record, MoveStage stage, String error) {
+        checkOwner(record.getTenantKey());
         record.setStage(stage);
         record.setError(error);
         record.setUpdatedAt(clock.millis());

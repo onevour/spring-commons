@@ -42,7 +42,9 @@ public class JdbcMoveStore implements MoveStore {
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS pending_changes BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS round_no BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS started_at BIGINT NOT NULL DEFAULT 0",
-            "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS cutover_at BIGINT NOT NULL DEFAULT 0");
+            "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS cutover_at BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS owner VARCHAR(64)",
+            "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS heartbeat BIGINT NOT NULL DEFAULT 0");
 
     static final String TABLES_DDL = "CREATE TABLE IF NOT EXISTS " + TABLES + " ("
             + "tenant_key VARCHAR(128) NOT NULL, table_name VARCHAR(64) NOT NULL, ordinal_no INT NOT NULL, "
@@ -154,6 +156,28 @@ public class JdbcMoveStore implements MoveStore {
         jdbc.update("UPDATE " + TABLE + " SET synced = ?, rows_copied = ?, tables_done = ?, tables_total = ?, pending_changes = ?, "
                         + "round_no = ?, updated_at = ? WHERE tenant_key = ?", flag(r.isSynced()), r.getRowsCopied(), r.getTablesDone(),
                 r.getTablesTotal(), r.getPendingChanges(), r.getRounds(), r.getUpdatedAt(), r.getTenantKey());
+    }
+
+    @Override
+    public boolean claims() {
+        return true;
+    }
+
+    // ** satu pemilik di banyak instance: UPDATE bersyarat, hanya satu instance yang mendapat 1 baris
+    @Override
+    public boolean claim(String tenantKey, String owner, long now, long staleBefore) {
+        return jdbc.update("UPDATE " + TABLE + " SET owner = ?, heartbeat = ? WHERE tenant_key = ? "
+                + "AND (owner IS NULL OR owner = ? OR heartbeat < ?)", owner, now, tenantKey, owner, staleBefore) == 1;
+    }
+
+    @Override
+    public boolean heartbeat(String tenantKey, String owner, long now) {
+        return jdbc.update("UPDATE " + TABLE + " SET heartbeat = ? WHERE tenant_key = ? AND owner = ?", now, tenantKey, owner) == 1;
+    }
+
+    @Override
+    public void unclaim(String tenantKey, String owner) {
+        jdbc.update("UPDATE " + TABLE + " SET owner = NULL WHERE tenant_key = ? AND owner = ?", tenantKey, owner);
     }
 
     @Override

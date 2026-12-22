@@ -181,6 +181,7 @@ berubah bila body tanpa `online`.
 | 7 | WARN bila log perubahan > batas (tiap 10 menit); `pending_changes` di status | `pending-warn` 100.000 |
 | 8 | status: tahap, tabel selesai / total, baris disalin, sisa perubahan, putaran, waktu mulai | - |
 | - | tunggu POST cutover setelah READY | `cutover-wait` 24 jam |
+| - | satu pemilik per pindah di banyak instance: klaim atomik `owner` / `heartbeat` di `oniv_tenant_move` (UPDATE bersyarat seperti `PurgeStore`), heartbeat selama salin / SYNCING / CUTOVER / SWITCHING; pemilik basi = diambil alih instance lain (saat start atau cek berkala); yang kehilangan klaim berhenti tanpa mengubah tahap. GET status dan POST cutover di instance mana saja | `owner-stale` 2 menit, `owner-heartbeat` 30 detik |
 
 ### 4.5 Cutover (`CUTOVER`)
 
@@ -209,8 +210,6 @@ tabel baru di tengah pindah; koneksi tujuan putus (pool ditutup, bukan toxiproxy
 
 - Satu executor pindah per instance: pindah online yang menunggu cutover (sampai 24 jam) menahan pindah lain di instance
   itu.
-- `recover()` berjalan di setiap instance yang start; dua instance bisa melanjutkan pindah yang sama (perilaku 2.5.0,
-  sekarang juga untuk SYNCING). Perlu klaim pemilik seperti `PurgeStore`.
 - Sisa trigger tanpa catatan pindah sama sekali (database utama dipulihkan, catatan hilang) tidak ditemukan otomatis;
   nama trigger berawalan `oniv_mv_`.
 - MariaDB: `CREATE` / `DROP TRIGGER` butuh metadata lock eksklusif sesaat per tabel. Transaksi aplikasi yang sedang

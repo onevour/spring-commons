@@ -37,4 +37,10 @@ public class MoveLimits {
 
     /** jeda cek ulang trigger dan tabel baru selama SYNCING */
     private Duration recheck = Duration.ofMinutes(1);
+
+    /** heartbeat pemilik pindah lebih tua dari ini = instance pemilik dianggap mati, pindah diambil instance lain */
+    private Duration ownerStale = Duration.ofMinutes(2);
+
+    /** jeda heartbeat pemilik dan cek pindah yang pemiliknya mati */
+    private Duration ownerHeartbeat = Duration.ofSeconds(30);
 }

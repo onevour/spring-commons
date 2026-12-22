@@ -60,4 +60,28 @@ public interface MoveStore {
     /** buang progres per tabel (pindah baru, selesai, atau dibatalkan) */
     default void clearTables(String tenantKey) {
     }
+
+    /** true = {@link #claim} sungguhan (banyak instance); baku false = satu instance, klaim selalu berhasil */
+    default boolean claims() {
+        return false;
+    }
+
+    /**
+     * ambil pindah tenant untuk {@code owner} secara atomik: hanya bila belum ada pemilik, pemiliknya sendiri, atau
+     * heartbeat pemilik lebih tua dari {@code staleBefore}. Pemilik tidak disentuh {@link #save}.
+     *
+     * @return false = dijalankan instance lain yang masih hidup
+     */
+    default boolean claim(String tenantKey, String owner, long now, long staleBefore) {
+        return true;
+    }
+
+    /** @return false = pindah sudah diambil instance lain (pemilik ini berhenti tanpa mengubah tahap) */
+    default boolean heartbeat(String tenantKey, String owner, long now) {
+        return true;
+    }
+
+    /** lepas klaim (pekerjaan selesai / berhenti di instance ini) */
+    default void unclaim(String tenantKey, String owner) {
+    }
 }
