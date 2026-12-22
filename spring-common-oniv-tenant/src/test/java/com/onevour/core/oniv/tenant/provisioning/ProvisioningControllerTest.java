@@ -152,6 +152,33 @@ class ProvisioningControllerTest {
     }
 
     @Test
+    void shouldAnswer409OnlineMoveNotSuitableWithTablesAndEstimate() throws Exception {
+        // Arrange
+        RoutedTenant tenant = new RoutedTenant(new RegistryTenant(), null);
+        when(service.require("4-A")).thenReturn(tenant);
+        com.onevour.core.oniv.tenant.move.FullCopyEstimate estimate = com.onevour.core.oniv.tenant.move.FullCopyEstimate.of(
+                java.util.Arrays.asList(new com.onevour.core.oniv.tenant.move.TenantRows.FullCopy("gl_note", "NO_PRIMARY_KEY", 150_000),
+                        new com.onevour.core.oniv.tenant.move.TenantRows.FullCopy("tax", "NOT_CAPTURED", 20)),
+                new com.onevour.core.oniv.tenant.move.MoveLimits());
+        doThrow(new com.onevour.core.oniv.tenant.move.OnlineMoveNotSuitableException(estimate))
+                .when(moves).move(eq(tenant), any(), eq(true));
+
+        // Act + Assert
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"database\":{\"key\":\"n2\",\"name\":\"erp_4_a\"},\"online\":true}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("ONLINE_MOVE_NOT_SUITABLE"))
+                .andExpect(jsonPath("$.full_copy_tables[0].table").value("gl_note"))
+                .andExpect(jsonPath("$.full_copy_tables[0].rows").value(150_000))
+                .andExpect(jsonPath("$.full_copy_tables[0].over_limit").value(true))
+                .andExpect(jsonPath("$.full_copy_tables[1].over_limit").value(false))
+                .andExpect(jsonPath("$.full_copy_rows").value(150_020))
+                .andExpect(jsonPath("$.cutover_estimate_seconds").value(16))
+                .andExpect(jsonPath("$.full_copy_max_rows").value(100_000))
+                .andExpect(jsonPath("$.cutover_target_seconds").value(300));
+    }
+
+    @Test
     void shouldPassSiteModulesAndLimitsToService() throws Exception {
         // Act + Assert
         mvc.perform(put("/api/internal/provisioning/tenants/4/sites/S001/modules").header(ProvisioningKeyGuard.HEADER, KEY)

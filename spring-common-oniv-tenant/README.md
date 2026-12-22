@@ -326,7 +326,10 @@ perubahan di database asal (`oniv_tenant_move_change`, PostgreSQL dan MariaDB), 
 yang bisa dilanjutkan (`oniv_tenant_move_table`), lalu mengejar perubahan. `GET /tenants/{id}` menjawab `SYNCING`, lalu
 `READY`, dengan `move_progress`. oniv mencatat `MOVING`, memanggil `POST /tenants/{id}/move/cutover`, dan menunggu
 `DONE` / `FAILED` seperti pindah biasa. Batas di `onevour.tenant.move.*` (`MoveLimits`): kejar 2 jam, maintenance
-cutover 10 menit. **Jangan deploy migrasi skema selama tenant pindah online** (`TenantMoveService.isSyncing`). Rincian:
+cutover 10 menit. Tabel yang disalin utuh saat cutover (tanpa primary key, `newIds`, syarat tenant bukan kolom langsung) dihitung dulu:
+di atas `full-copy-max-rows` (100.000 per tabel) atau perkiraan di atas `cutover-target` (5 menit, 10.000 baris/detik)
+= 409 `ONLINE_MOVE_NOT_SUITABLE` tanpa trigger, dan FAILED bila tumbuh melewati batas saat READY.
+**Jangan deploy migrasi skema selama tenant pindah online** (`TenantMoveService.isSyncing`). Rincian:
 [docs/large-tenant-design.md §4](docs/large-tenant-design.md).
 
 Cara `TenantRows` menyalin, sama di semua aplikasi:

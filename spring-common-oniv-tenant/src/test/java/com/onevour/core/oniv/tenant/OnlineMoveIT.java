@@ -10,6 +10,7 @@ import com.onevour.core.oniv.tenant.move.TenantDataMover;
 import com.onevour.core.oniv.tenant.move.TenantMoveService;
 import com.onevour.core.oniv.tenant.move.TenantRows;
 import com.onevour.core.oniv.tenant.move.TenantTable;
+import com.onevour.core.oniv.tenant.move.OnlineMoveNotSuitableException;
 import com.onevour.core.oniv.tenant.move.TriggerChangeCapture;
 import com.onevour.core.oniv.tenant.provisioning.TenantDatabaseCreator;
 import com.onevour.core.oniv.tenant.provisioning.TenantSchema;
@@ -238,6 +239,28 @@ class OnlineMoveIT {
 
         assertThat(f.snapshot(f.target, A)).isEqualTo(expected);
         assertThat(f.count(f.target, "om_extra", A)).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @MethodSource("servers")
+    void shouldRefuseOnlineMoveWhenTableWithoutPrimaryKeyIsOverLimit(String env) throws Exception {
+        // Arrange: om_note (tanpa primary key) berisi 2 baris tenant A; batas salin utuh 1 baris
+        MoveLimits limits = new MoveLimits();
+        limits.setFullCopyMaxRows(1);
+        Fixture f = fixture(env, limits);
+
+        // Act
+        OnlineMoveNotSuitableException e = org.assertj.core.api.Assertions.catchThrowableOfType(
+                () -> f.service.move(f.tenant.get(), f.payload(), true), OnlineMoveNotSuitableException.class);
+
+        // Assert: 409, tidak ada catatan pindah, trigger, tabel log, maupun salinan tujuan
+        assertThat(e.getStatus()).isEqualTo(409);
+        assertThat(e.getEstimate().getOffending()).extracting(TenantRows.FullCopy::getTable, TenantRows.FullCopy::getRows)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("om_note", 2L));
+        assertThat(f.store.find(A)).isEmpty();
+        assertThat(f.capture.installedTriggers(f.source, A)).isZero();
+        assertThat(f.tableExists(f.source, TriggerChangeCapture.LOG)).isFalse();
+        assertThat(f.count(f.target, "om_parent", A)).isZero();
     }
 
     @ParameterizedTest

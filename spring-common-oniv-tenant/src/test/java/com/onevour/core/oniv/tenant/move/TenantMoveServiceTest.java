@@ -286,6 +286,11 @@ class TenantMoveServiceTest {
     private final List<java.util.function.Consumer<java.time.Duration>> onSleep = new ArrayList<>();
     private final List<Map<String, List<List<Object>>>> recopied = new ArrayList<>();
     private Runnable duringCutover = () -> { };
+    /** baris tenant tabel tanpa primary key "note" di asal; 0 = tidak ada tabel salin utuh */
+    private long noteRows = 0;
+    private final List<java.util.Set<String>> fullCopyCalls = new ArrayList<>();
+    /** baris "note" setelah salin keyset (tabel tumbuh selama SYNCING); 0 = tetap */
+    private long noteRowsAfterCopy = 0;
 
     private final TenantRows onlineRows = new TenantRows(Engine.MARIADB.getDialect(), new TenantDataMover() {
     }) {
@@ -303,8 +308,19 @@ class TenantMoveServiceTest {
                 orders.setRowsCopied(42);
                 orders.setDone(true);
                 progress.save(orders);
+                if (noteRows > 0) progress.save(MoveTableProgress.of("note", 1, MoveTableProgress.Mode.FULL));
             }
+            if (noteRowsAfterCopy > 0) noteRows = noteRowsAfterCopy;
             return 42;
+        }
+
+        @Override
+        public List<FullCopy> fullCopies(DataSource source, RoutedTenant tenant, java.util.function.Predicate<TenantTable> captured,
+                                         java.util.Set<String> only) {
+            fullCopyCalls.add(only);
+            if (noteRows == 0 || (only != null && !only.contains("note"))) return java.util.Collections.emptyList();
+            return java.util.Collections.singletonList(new FullCopy("note", only == null ? FullCopy.NO_PRIMARY_KEY : FullCopy.PLANNED,
+                    noteRows));
         }
 
         @Override
@@ -425,6 +441,63 @@ class TenantMoveServiceTest {
         assertThat(events).endsWith("capture stop n1-shared/csa_shared", "remove n2-dedicated/csa_4_a");
         assertThat(online.status("4-A").get().getDbKey()).isEqualTo("n1-shared");
         assertThat(online.isSyncing("4-A")).isFalse();
+    }
+
+    @Test
+    void shouldRefuseOnlineMoveBeforeAnyTriggerWhenFullCopyAtCutoverIsTooBig() {
+        // Arrange: tabel tanpa primary key 150.000 baris tenant (batas 100.000)
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        noteRows = 150_000;
+
+        // Act
+        OnlineMoveNotSuitableException e = catchThrowableOfType(() -> online.move(tenant(source, null), payload(target), true),
+                OnlineMoveNotSuitableException.class);
+
+        // Assert: 409, tidak ada catatan, trigger, maupun salinan tujuan
+        assertThat(e.getStatus()).isEqualTo(409);
+        assertThat(e.getMessage()).startsWith("ONLINE_MOVE_NOT_SUITABLE").contains("tabel note 150000 baris > 100000");
+        assertThat(e.getEstimate().getOffending()).extracting(TenantRows.FullCopy::getTable).containsExactly("note");
+        assertThat(e.getEstimate().getSeconds()).isEqualTo(15);
+        assertThat(store.find("4-A")).isEmpty();
+        assertThat(events).isEmpty();
+    }
+
+    @Test
+    void shouldRefuseWhenEstimatedCutoverIsOverTargetEvenIfEachTableIsSmall() {
+        MoveLimits limits = new MoveLimits();
+        limits.setFullCopyRowsPerSecond(100);
+        TenantMoveService slow = new TenantMoveService(routing, catalog, pools, creator, schema, onlineRows, store, Runnable::run,
+                duration -> { }, clock, capture, limits);
+        noteRows = 90_000;
+
+        OnlineMoveNotSuitableException e = catchThrowableOfType(() -> slow.move(tenant(source, null), payload(target), true),
+                OnlineMoveNotSuitableException.class);
+
+        assertThat(e.getMessage()).contains("perkiraan cutover 900 detik (90000 baris) > target 300 detik");
+        assertThat(e.getEstimate().getOffending()).extracting(TenantRows.FullCopy::getTable).containsExactly("note");
+        assertThat(events).isEmpty();
+    }
+
+    @Test
+    void shouldFailAtReadyWhenFullCopyTableGrewOverLimit() {
+        // Arrange: 50.000 baris saat POST move, tumbuh menjadi 120.000 sebelum READY
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        noteRows = 50_000;
+        noteRowsAfterCopy = 120_000;
+
+        // Act
+        online.move(tenant(source, null), payload(target), true);
+
+        // Assert: FAILED sebelum cutover diminta, dibersihkan seperti gagal lain
+        MoveRecord record = store.find("4-A").get();
+        assertThat(record.getStage()).isEqualTo(MoveStage.FAILED);
+        assertThat(record.getError()).startsWith("ONLINE_MOVE_NOT_SUITABLE").contains("tabel note 120000 baris");
+        assertThat(record.getFullCopyRows()).isEqualTo(120_000);
+        assertThat(fullCopyCalls).contains(null, java.util.Collections.singleton("note"));
+        assertThat(events).endsWith("capture stop n1-shared/csa_shared", "remove n2-dedicated/csa_4_a");
+        assertThat(events).doesNotContain("cutover rows");
     }
 
     @Test

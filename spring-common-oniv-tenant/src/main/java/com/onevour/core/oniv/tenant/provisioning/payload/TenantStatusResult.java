@@ -41,5 +41,10 @@ public class TenantStatusResult {
         private long round;
         /** epoch ms pindah dimulai */
         private long startedAt;
+        /** tabel yang disalin utuh saat cutover (tanpa primary key, newIds, syarat tenant bukan kolom langsung) */
+        private int fullCopyTables;
+        private long fullCopyRows;
+        /** perkiraan lama salin utuh saat cutover (detik), dari onevour.tenant.move.full-copy-rows-per-second */
+        private long cutoverEstimateSeconds;
     }
 }

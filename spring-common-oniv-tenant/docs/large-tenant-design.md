@@ -183,6 +183,28 @@ berubah bila body tanpa `online`.
 | - | tunggu POST cutover setelah READY | `cutover-wait` 24 jam |
 | - | satu pemilik per pindah di banyak instance: klaim atomik `owner` / `heartbeat` di `oniv_tenant_move` (UPDATE bersyarat seperti `PurgeStore`), heartbeat selama salin / SYNCING / CUTOVER / SWITCHING; pemilik basi = diambil alih instance lain (saat start atau cek berkala); yang kehilangan klaim berhenti tanpa mengubah tahap. GET status dan POST cutover di instance mana saja | `owner-stale` 2 menit, `owner-heartbeat` 30 detik |
 
+### 4.4a Cek awal salin utuh (`ONLINE_MOVE_NOT_SUITABLE`)
+
+Tabel yang tidak bisa disalin bertahap (tanpa primary key, `newIds`, syarat tenant bukan kolom langsung; ERP punya 63
+tabel tanpa PK) disalin utuh saat cutover, saat tenant sudah maintenance. Supaya tidak ketahuan terlambat:
+
+- **Saat POST move online, sebelum trigger / salinan apa pun:** daftar tabel salin utuh disusun, baris tenant dihitung
+  (`COUNT` dengan syarat tenant, hanya baca), perkiraan cutover = total baris / `full-copy-rows-per-second`. Ada tabel
+  di atas `full-copy-max-rows`, atau perkiraan di atas `cutover-target` = **409 `ONLINE_MOVE_NOT_SUITABLE`**, tanpa
+  catatan pindah, trigger, maupun salinan tujuan. Body:
+  `{code, error, message, full_copy_tables: [{table, reason, rows, over_limit}], full_copy_rows, cutover_estimate_seconds,
+  full_copy_max_rows, cutover_target_seconds}`; `reason` = `NO_PRIMARY_KEY` | `NEW_IDS` | `NOT_CAPTURED`. oniv-account
+  menawarkan pindah biasa (maintenance) atau aplikasi menambah primary key.
+- **Lagi saat READY** (dan tiap `recheck` selama READY, tabel bisa tumbuh): tabel FULL di rencana dihitung ulang;
+  lewat batas = FAILED dengan pesan yang sama sebelum oniv memanggil cutover; trigger dilepas, salinan dihapus.
+- `move_progress`: `full_copy_tables`, `full_copy_rows`, `cutover_estimate_seconds`.
+
+| Properti `onevour.tenant.move.*` | Baku | Asal |
+| --- | --- | --- |
+| `full-copy-max-rows` | 100.000 baris per tabel | sudah ada (2.6.0) |
+| `full-copy-rows-per-second` | 10.000 | sepertiga dari yang terukur LargeTenantIT (100.000 baris tanpa PK saat cutover: PG ~3 dtk = ~33.000/dtk, MariaDB ~2 dtk = ~50.000/dtk, docker lokal) |
+| `cutover-target` | 5 menit | target lama salin utuh; batas keras `cutover-limit` 10 menit tetap. Tunggu `SETTLE` 90 detik di awal cutover di luar perkiraan ini |
+
 ### 4.5 Cutover (`CUTOVER`)
 
 1. tunggu `SETTLE` (semua instance melihat maintenance);
@@ -295,6 +317,57 @@ Test:
 - uji beban sekali di staging dengan ukuran mendekati prod (60 GB) sebelum purge prod pertama, dengan replika aktif:
   ukur lag replika dan pertumbuhan WAL / binlog;
 - pulihkan arsip end-to-end di dev (purge → pulihkan → jumlah baris dan file sama).
+
+### Rollout 2.6.0: hak database untuk pindah online (audit dev 2026-12-22, hanya baca)
+
+Pindah (salin, trigger, tabel log `oniv_tenant_move_change`, fungsi `oniv_tenant_move_log` di PostgreSQL) berjalan
+dengan **user runtime node asal** (`TenantPools`, role Vault `<service>[-<node>]`), bukan provisioner. Provisioner
+hanya membuat / menghapus database (`TenantDatabaseCreator`). Yang dibutuhkan user runtime di database asal:
+
+| Engine | Butuh | Grant `vault-node-setup.sh` sekarang |
+| --- | --- | --- |
+| PostgreSQL | `CREATE TRIGGER`: pemilik tabel atau hak `TRIGGER`; `CREATE` di schema `public` (tabel log + `CREATE FUNCTION oniv_tenant_move_log` di schema itu) | runtime anggota role pemilik (`sds_absence` HR, `sds_desktop` ERP), database tenant `OWNER` runtime, schema `public` milik `pg_database_owner` = cukup |
+| MariaDB | hak `TRIGGER` + `CREATE` (tabel log) di database tenant; bila binlog aktif juga `SUPER` atau `log_bin_trust_function_creators = 1` | runtime `ALL PRIVILEGES` pada pola database service (termasuk `TRIGGER`, `CREATE`) = cukup selama binlog mati |
+
+Hasil di dev (154.26.138.235):
+
+| Node | Database / user runtime | Hasil |
+| --- | --- | --- |
+| postgres-16-n1-shared | `oniv_hr_shared` (pemilik `sds_absence`, 271 tabel milik `sds_absence`): `sds_absence_api_n1_shared`, `sds_absence_api` | TRIGGER 271/271, pemilik (lewat keanggotaan) 271/271, `CREATE` di `public`: ya |
+| postgres-16-n1-shared | `oniv_erp_shared` (pemilik `sds_desktop`, 352 tabel milik `sds_desktop_api_n1_shared`): `sds_desktop_api_n1_shared` | TRIGGER 352/352, pemilik 352/352, `CREATE` di `public`: ya |
+| postgres-16-n2-shared | `oniv_hr_shared`: `sds_absence_api_n2_shared` | TRIGGER 271/271, `CREATE` di `public`: ya |
+| mariadb-sds-n1-shared | `sds_mobile_api_n1_shared`: `ALL` pada `sds\_mobile\_shared`, `sds\_mobile\_%`, `oniv\_salesman\_%` | cukup; `log_bin = 0`, `log_bin_trust_function_creators = 0` |
+| mariadb-csa-n1-shared | `csa_express_api_n1_shared`: `ALL` pada `csa\_%` | cukup; `log_bin = 0` |
+| mariadb-drc-n1-shared | `drc_mobile_api_n1_shared`: `ALL` pada `drc\_%` | cukup; `log_bin = 0` |
+
+**Dev: tidak ada grant yang perlu diubah.** Belum dicek: node utama (role tanpa akhiran node) ERP / Salesman / CSA /
+DRC di luar container di atas, dan node `-dedicated` / `-isolate` yang belum berisi tenant.
+
+Bila cek di node lain / prod gagal, pernyataan yang dipakai (dev sudah disetujui, **belum dijalankan**; prod perlu OK
+owner). `<runtime>` = user runtime node, `<owner>` = pemilik tabel:
+
+```sql
+-- PostgreSQL, per database tenant asal, sebagai superuser / pemilik
+GRANT TRIGGER ON ALL TABLES IN SCHEMA public TO <runtime>;
+ALTER DEFAULT PRIVILEGES FOR ROLE <owner> IN SCHEMA public GRANT TRIGGER ON TABLES TO <runtime>;
+GRANT CREATE ON SCHEMA public TO <runtime>;
+
+-- MariaDB, per node, bila runtime bukan ALL PRIVILEGES pada pola database service
+GRANT TRIGGER, CREATE ON `<pola>`.* TO '<runtime>'@'%';
+-- MariaDB, hanya bila @@log_bin = 1 di node itu (CREATE TRIGGER tanpa SUPER ditolak)
+SET GLOBAL log_bin_trust_function_creators = 1;   -- plus log_bin_trust_function_creators = 1 di my.cnf node
+```
+
+Cek hanya baca sebelum rollout prod, per node:
+
+```sql
+-- PostgreSQL, di database tenant asal
+SELECT count(*) FILTER (WHERE has_table_privilege('<runtime>', c.oid, 'TRIGGER')) AS trigger_ok, count(*) AS tables,
+       has_schema_privilege('<runtime>', 'public', 'CREATE') AS schema_create
+FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p');
+-- MariaDB
+SELECT @@log_bin, @@log_bin_trust_function_creators; SHOW GRANTS FOR '<runtime>'@'%';
+```
 
 ## 8. Pertanyaan untuk Zul (dengan rekomendasi)
 

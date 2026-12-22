@@ -38,6 +38,11 @@ public class MoveRecord {
     private long startedAt;
     /** saat cutover diminta (tenant maintenance); 0 = belum */
     private long cutoverAt;
+    /** tabel yang disalin utuh saat cutover (tanpa primary key, newIds, syarat tenant bukan kolom langsung) */
+    private int fullCopyTables;
+    private long fullCopyRows;
+    /** perkiraan lama salin utuh saat cutover (detik) */
+    private long cutoverEstimateSeconds;
 
     public static MoveRecord start(String tenantKey, DatabasePlacement source, DatabasePlacement target, long now) {
         MoveRecord record = new MoveRecord();

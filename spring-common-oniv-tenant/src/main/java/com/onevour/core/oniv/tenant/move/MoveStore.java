@@ -38,6 +38,9 @@ public interface MoveStore {
             current.setTablesTotal(record.getTablesTotal());
             current.setPendingChanges(record.getPendingChanges());
             current.setRounds(record.getRounds());
+            current.setFullCopyTables(record.getFullCopyTables());
+            current.setFullCopyRows(record.getFullCopyRows());
+            current.setCutoverEstimateSeconds(record.getCutoverEstimateSeconds());
             current.setUpdatedAt(record.getUpdatedAt());
             save(current);
         });

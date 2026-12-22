@@ -32,6 +32,19 @@ public class MoveLimits {
     /** tabel tanpa penangkap perubahan yang lebih besar dari ini tidak disalin saat cutover: dibatalkan */
     private long fullCopyMaxRows = 100_000;
 
+    /**
+     * kecepatan salin utuh saat cutover untuk perkiraan lama maintenance. Baku 10.000 baris/detik: sepertiga dari yang
+     * terukur di LargeTenantIT (PostgreSQL ~33.000, MariaDB ~50.000 baris/detik, docker lokal), karena jaringan dan beban
+     * prod lebih lambat.
+     */
+    private long fullCopyRowsPerSecond = 10_000;
+
+    /**
+     * target lama salin utuh saat cutover; perkiraan di atas ini = pindah online ditolak (409 ONLINE_MOVE_NOT_SUITABLE)
+     * saat POST move dan FAILED saat READY. Batas keras tetap {@link #cutoverLimit}.
+     */
+    private Duration cutoverTarget = Duration.ofMinutes(5);
+
     /** jeda putaran kejar bila tidak ada perubahan baru */
     private Duration syncPoll = Duration.ofSeconds(5);
 

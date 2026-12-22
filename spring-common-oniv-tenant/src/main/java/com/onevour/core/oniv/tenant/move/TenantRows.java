@@ -558,6 +558,82 @@ public class TenantRows {
         }
     }
 
+    /** tabel yang disalin utuh saat cutover dan jumlah baris tenantnya */
+    public static final class FullCopy {
+        public static final String NO_PRIMARY_KEY = "NO_PRIMARY_KEY";
+        public static final String NEW_IDS = "NEW_IDS";
+        public static final String NOT_CAPTURED = "NOT_CAPTURED";
+        /** sudah FULL di rencana pindah yang berjalan */
+        public static final String PLANNED = "PLANNED";
+
+        private final String table;
+        private final String reason;
+        private final long rows;
+
+        public FullCopy(String table, String reason, long rows) {
+            this.table = table;
+            this.reason = reason;
+            this.rows = rows;
+        }
+
+        public String getTable() {
+            return table;
+        }
+
+        public String getReason() {
+            return reason;
+        }
+
+        public long getRows() {
+            return rows;
+        }
+
+        @Override
+        public String toString() {
+            return table + "(" + reason + ", " + rows + ")";
+        }
+    }
+
+    /**
+     * Tabel yang akan disalin utuh saat cutover beserta COUNT baris tenant di asal. Hanya membaca: dipakai sebelum
+     * pindah online dimulai (belum ada trigger / salinan) dan lagi saat READY.
+     *
+     * @param only null = susun dari aturan (tanpa primary key, {@link TenantTable#newIds}, tidak tertangkap
+     *             {@code captured}); selain itu = hanya tabel bernama ini (tabel FULL di rencana yang berjalan)
+     */
+    public List<FullCopy> fullCopies(DataSource source, RoutedTenant tenant, java.util.function.Predicate<TenantTable> captured,
+                                     java.util.Set<String> only) {
+        try (Connection from = source.getConnection()) {
+            boolean auto = from.getAutoCommit();
+            from.setAutoCommit(false);
+            try {
+                mover.prepare(from);
+                List<FullCopy> result = new ArrayList<>();
+                for (TenantTable table : mover.tables(from, tenant, MovePurpose.COPY)) {
+                    if (!table.isCopied()) continue;
+                    String reason;
+                    if (primaryKey(from, table.getName()).isEmpty()) reason = FullCopy.NO_PRIMARY_KEY;
+                    else if (table.getNewIdColumn() != null) reason = FullCopy.NEW_IDS;
+                    else if (!captured.test(table)) reason = FullCopy.NOT_CAPTURED;
+                    else reason = null;
+                    if (only != null) {
+                        if (!only.contains(table.getName())) continue;
+                        if (reason == null) reason = FullCopy.PLANNED;
+                    } else if (reason == null) {
+                        continue;
+                    }
+                    result.add(new FullCopy(table.getName(), reason, count(from, table)));
+                }
+                return result;
+            } finally {
+                rollback(from);
+                from.setAutoCommit(auto);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("tabel salin utuh tenant " + tenant.getTenantKey() + " gagal dihitung: " + e.getMessage(), e);
+        }
+    }
+
     /**
      * tabel salin (COPY) yang belum ada di progres: semua tabel pada pindah baru, atau tabel yang dibuat di tengah
      * pindah

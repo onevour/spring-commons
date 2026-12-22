@@ -43,6 +43,9 @@ public class JdbcMoveStore implements MoveStore {
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS round_no BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS started_at BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS cutover_at BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS full_copy_tables INT NOT NULL DEFAULT 0",
+            "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS full_copy_rows BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS cutover_estimate_seconds BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS owner VARCHAR(64)",
             "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS heartbeat BIGINT NOT NULL DEFAULT 0");
 
@@ -53,7 +56,8 @@ public class JdbcMoveStore implements MoveStore {
 
     private static final String COLUMNS = "tenant_key, stage, engine, source_node, source_database, source_host, source_port, "
             + "source_tier, target_node, target_database, target_host, target_port, target_tier, error, updated_at, online, synced, "
-            + "rows_copied, tables_done, tables_total, pending_changes, round_no, started_at, cutover_at";
+            + "rows_copied, tables_done, tables_total, pending_changes, round_no, started_at, cutover_at, "
+            + "full_copy_tables, full_copy_rows, cutover_estimate_seconds";
 
     private static final RowMapper<MoveRecord> ROW = (rs, i) -> {
         MoveRecord record = new MoveRecord();
@@ -81,6 +85,9 @@ public class JdbcMoveStore implements MoveStore {
         record.setRounds(rs.getLong("round_no"));
         record.setStartedAt(rs.getLong("started_at"));
         record.setCutoverAt(rs.getLong("cutover_at"));
+        record.setFullCopyTables(rs.getInt("full_copy_tables"));
+        record.setFullCopyRows(rs.getLong("full_copy_rows"));
+        record.setCutoverEstimateSeconds(rs.getLong("cutover_estimate_seconds"));
         return record;
     };
 
@@ -121,17 +128,18 @@ public class JdbcMoveStore implements MoveStore {
                 r.getSourcePort(), r.getSourceTier(), r.getTargetNode(), r.getTargetDatabase(), r.getTargetHost(),
                 r.getTargetPort(), r.getTargetTier(), r.getError(), r.getUpdatedAt(), flag(r.isOnline()), flag(r.isSynced()),
                 r.getRowsCopied(), r.getTablesDone(), r.getTablesTotal(), r.getPendingChanges(), r.getRounds(), r.getStartedAt(),
-                r.getCutoverAt(), r.getTenantKey()};
+                r.getCutoverAt(), r.getFullCopyTables(), r.getFullCopyRows(), r.getCutoverEstimateSeconds(), r.getTenantKey()};
         int updated = jdbc.update("UPDATE " + TABLE + " SET stage = ?, engine = ?, source_node = ?, source_database = ?, "
                 + "source_host = ?, source_port = ?, source_tier = ?, target_node = ?, target_database = ?, target_host = ?, "
                 + "target_port = ?, target_tier = ?, error = ?, updated_at = ?, online = ?, synced = ?, rows_copied = ?, "
-                + "tables_done = ?, tables_total = ?, pending_changes = ?, round_no = ?, started_at = ?, cutover_at = ? "
-                + "WHERE tenant_key = ?", values);
+                + "tables_done = ?, tables_total = ?, pending_changes = ?, round_no = ?, started_at = ?, cutover_at = ?, "
+                + "full_copy_tables = ?, full_copy_rows = ?, cutover_estimate_seconds = ? WHERE tenant_key = ?", values);
         if (updated == 0) {
             jdbc.update("INSERT INTO " + TABLE + " (stage, engine, source_node, source_database, source_host, source_port, "
                     + "source_tier, target_node, target_database, target_host, target_port, target_tier, error, updated_at, "
-                    + "online, synced, rows_copied, tables_done, tables_total, pending_changes, round_no, started_at, cutover_at, tenant_key) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values);
+                    + "online, synced, rows_copied, tables_done, tables_total, pending_changes, round_no, started_at, cutover_at, "
+                    + "full_copy_tables, full_copy_rows, cutover_estimate_seconds, tenant_key) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values);
         }
     }
 
@@ -154,8 +162,9 @@ public class JdbcMoveStore implements MoveStore {
     @Override
     public void progress(MoveRecord r) {
         jdbc.update("UPDATE " + TABLE + " SET synced = ?, rows_copied = ?, tables_done = ?, tables_total = ?, pending_changes = ?, "
-                        + "round_no = ?, updated_at = ? WHERE tenant_key = ?", flag(r.isSynced()), r.getRowsCopied(), r.getTablesDone(),
-                r.getTablesTotal(), r.getPendingChanges(), r.getRounds(), r.getUpdatedAt(), r.getTenantKey());
+                        + "round_no = ?, full_copy_tables = ?, full_copy_rows = ?, cutover_estimate_seconds = ?, updated_at = ? WHERE tenant_key = ?",
+                flag(r.isSynced()), r.getRowsCopied(), r.getTablesDone(), r.getTablesTotal(), r.getPendingChanges(), r.getRounds(),
+                r.getFullCopyTables(), r.getFullCopyRows(), r.getCutoverEstimateSeconds(), r.getUpdatedAt(), r.getTenantKey());
     }
 
     @Override

@@ -303,7 +303,14 @@ public class TenantMoveService {
         }
         catalog.learn(target);
         if (online) {
+            // ** cek awal sebelum trigger / salinan apa pun: salin utuh saat cutover harus kecil
+            FullCopyEstimate estimate = FullCopyEstimate.of(mover.fullCopies(pools.get(source), tenant, capture::captures, null), limits);
+            if (!estimate.isSuitable()) {
+                log.warn("pindah DB online tenant {} ditolak: {}", tenant.getTenantKey(), estimate.message());
+                throw new OnlineMoveNotSuitableException(estimate);
+            }
             MoveRecord record = MoveRecord.startOnline(tenant.getTenantKey(), source, target, clock.millis());
+            apply(record, estimate);
             store.clearTables(tenant.getTenantKey());
             store.save(record);
             claimNew(tenant.getTenantKey());
@@ -378,6 +385,9 @@ public class TenantMoveService {
                 progress.setPendingChanges(record.getPendingChanges());
                 progress.setRound(record.getRounds());
                 progress.setStartedAt(record.getStartedAt());
+                progress.setFullCopyTables(record.getFullCopyTables());
+                progress.setFullCopyRows(record.getFullCopyRows());
+                progress.setCutoverEstimateSeconds(record.getCutoverEstimateSeconds());
                 result.setMoveProgress(progress);
             }
             return result;
@@ -474,6 +484,7 @@ public class TenantMoveService {
         // ** -1 = belum pernah: penangkap wajib dipasang sebelum salin pertama
         long checkedAt = -1;
         long warnedAt = -1;
+        long fullCheckedAt = -1;
         long roundsAtSync = record.getRounds();
         while (true) {
             checkOwner(key);
@@ -504,8 +515,18 @@ public class TenantMoveService {
             record.setPendingChanges(pending);
             record.setRounds(record.getRounds() + 1);
             record.setUpdatedAt(clock.millis());
-            store.progress(record);
             now = clock.millis();
+            // ** saat READY (dan tiap recheck selama READY): ukuran tabel salin utuh bisa sudah tumbuh
+            if (ready(record) && (readyAt == 0 || fullCheckedAt < 0 || now - fullCheckedAt >= limits.getRecheck().toMillis())) {
+                fullCheckedAt = now;
+                FullCopyEstimate estimate = fullCopy(key, tenant, from);
+                apply(record, estimate);
+                if (!estimate.isSuitable()) {
+                    abandon(record, estimate.message());
+                    return false;
+                }
+            }
+            store.progress(record);
             if (pending > limits.getPendingWarn() && (warnedAt < 0 || now - warnedAt >= Duration.ofMinutes(10).toMillis())) {
                 warnedAt = now;
                 log.warn("pindah DB online tenant {}: {} perubahan menunggu di log (batas peringatan {})", key, pending,
@@ -568,6 +589,22 @@ public class TenantMoveService {
             again = true;
         }
         return again;
+    }
+
+    /** perkiraan salin utuh untuk tabel FULL yang belum selesai di rencana yang berjalan */
+    private FullCopyEstimate fullCopy(String key, RoutedTenant tenant, DataSource from) {
+        Set<String> full = new HashSet<>();
+        for (MoveTableProgress table : store.tables(key)) {
+            if (table.getMode() == MoveTableProgress.Mode.FULL && !table.isDone()) full.add(table.getTableName());
+        }
+        return FullCopyEstimate.of(full.isEmpty() ? java.util.Collections.emptyList()
+                : mover.fullCopies(from, tenant, capture::captures, full), limits);
+    }
+
+    private static void apply(MoveRecord record, FullCopyEstimate estimate) {
+        record.setFullCopyTables(estimate.getTables().size());
+        record.setFullCopyRows(estimate.getRows());
+        record.setCutoverEstimateSeconds(estimate.getSeconds());
     }
 
     /** CUTOVER: registry MOVING; tunggu semua instance, kejar sampai 0, tabel tanpa penangkap, cocokkan, sequence */

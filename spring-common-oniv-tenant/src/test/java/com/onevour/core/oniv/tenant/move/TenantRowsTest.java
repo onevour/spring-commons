@@ -297,6 +297,30 @@ class TenantRowsTest {
     }
 
     @Test
+    void shouldCountTenantRowsOfTablesCopiedWholeAtCutoverWithoutWriting() throws SQLException {
+        // Arrange: note tanpa primary key, log memakai id baru, line tidak tertangkap
+        onlineTables();
+        fill(source, 7L, 5);
+        lines(source, 7L, 3, 2);
+        execute(source, "INSERT INTO \"note\" VALUES (7, 'a')", "INSERT INTO \"note\" VALUES (7, 'b')", "INSERT INTO \"note\" VALUES (8, 'c')");
+        TenantRows online = new TenantRows(H2, mover);
+
+        // Act
+        List<TenantRows.FullCopy> found = online.fullCopies(source, tenant, table -> !table.getName().equals("line"), null);
+        List<TenantRows.FullCopy> planned = online.fullCopies(source, tenant, table -> true, java.util.Collections.singleton("parent"));
+
+        // Assert
+        assertThat(found).extracting(TenantRows.FullCopy::getTable, TenantRows.FullCopy::getReason, TenantRows.FullCopy::getRows)
+                .containsExactlyInAnyOrder(
+                        org.assertj.core.groups.Tuple.tuple("log", TenantRows.FullCopy.NEW_IDS, count(source, "\"log\" WHERE \"company_id\" = 7")),
+                        org.assertj.core.groups.Tuple.tuple("line", TenantRows.FullCopy.NOT_CAPTURED, 6L),
+                        org.assertj.core.groups.Tuple.tuple("note", TenantRows.FullCopy.NO_PRIMARY_KEY, 2L));
+        assertThat(planned).extracting(TenantRows.FullCopy::getTable, TenantRows.FullCopy::getReason)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("parent", TenantRows.FullCopy.PLANNED));
+        assertThat(count(target, "\"parent\"")).isZero();
+    }
+
+    @Test
     void shouldResumeKeysetCopyFromLastPkAfterInterruption() throws SQLException {
         // Arrange: chunk 100 baris, parent / child 350 baris, line PK gabungan 7 x 50
         onlineTables();

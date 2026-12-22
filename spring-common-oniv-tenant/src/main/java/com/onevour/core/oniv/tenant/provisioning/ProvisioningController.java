@@ -2,7 +2,10 @@ package com.onevour.core.oniv.tenant.provisioning;
 
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
+import com.onevour.core.oniv.tenant.move.FullCopyEstimate;
+import com.onevour.core.oniv.tenant.move.OnlineMoveNotSuitableException;
 import com.onevour.core.oniv.tenant.move.TenantMoveService;
+import com.onevour.core.oniv.tenant.move.TenantRows;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionModulesRequest;
@@ -310,6 +313,24 @@ public class ProvisioningController {
         body.put("code", e.getStatus());
         if (e instanceof NotSupportedException) body.put("error", NotSupportedException.ERROR);
         body.put("message", e.getMessage());
+        if (e instanceof OnlineMoveNotSuitableException) {
+            FullCopyEstimate estimate = ((OnlineMoveNotSuitableException) e).getEstimate();
+            body.put("error", OnlineMoveNotSuitableException.ERROR);
+            java.util.List<Map<String, Object>> tables = new java.util.ArrayList<>();
+            for (TenantRows.FullCopy each : estimate.getTables()) {
+                Map<String, Object> table = new LinkedHashMap<>();
+                table.put("table", each.getTable());
+                table.put("reason", each.getReason());
+                table.put("rows", each.getRows());
+                table.put("over_limit", each.getRows() > estimate.getMaxRows());
+                tables.add(table);
+            }
+            body.put("full_copy_tables", tables);
+            body.put("full_copy_rows", estimate.getRows());
+            body.put("cutover_estimate_seconds", estimate.getSeconds());
+            body.put("full_copy_max_rows", estimate.getMaxRows());
+            body.put("cutover_target_seconds", estimate.getTargetSeconds());
+        }
         return ResponseEntity.status(e.getStatus()).body(body);
     }
 }
