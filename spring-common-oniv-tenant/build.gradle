@@ -90,6 +90,7 @@ tasks.named('test') {
     useJUnitPlatform()
     exclude '**/LargeTenantIT*'
     exclude '**/OnlineMoveIT*'
+    exclude '**/MoveLockWaitIT*'
 }
 
 // tenant ~5 juta baris di PostgreSQL / MariaDB sungguhan dengan heap 256 MB: arsip, salin, dan purge wajib streaming.
@@ -101,6 +102,7 @@ tasks.register('largeTenantTest', Test) {
     classpath = sourceSets.test.runtimeClasspath
     include '**/LargeTenantIT*'
     include '**/OnlineMoveIT*'
+    include '**/MoveLockWaitIT*'
     maxHeapSize = '256m'
     jvmArgs '-XX:+HeapDumpOnOutOfMemoryError'
     testLogging {

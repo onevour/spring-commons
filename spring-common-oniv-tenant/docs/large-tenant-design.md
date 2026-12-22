@@ -158,8 +158,14 @@ berubah bila body tanpa `online`.
   keyset. Baris tenant lain tidak menulis apa pun: PostgreSQL lewat `WHEN (NEW.kolom IN (..) OR OLD.kolom IN (..))`
   (fungsi tidak dipanggil), MariaDB lewat `IF .. THEN INSERT .. VALUES` (bukan `INSERT .. SELECT`, yang memegang kunci
   AUTO-INC tabel log untuk setiap baris semua tenant). UPDATE dicek NEW dan OLD (baris pindah tenant / ganti PK).
-- Dipasang dengan batas tunggu kunci 5 detik (PG `SET LOCAL lock_timeout`, MariaDB `lock_wait_timeout`), 3 percobaan,
-  lalu gagal bersih.
+- Dipasang dan dilepas per tabel dalam transaksi pendek dengan batas tunggu kunci 2 detik (PG `SET LOCAL
+  lock_timeout`, MariaDB `lock_wait_timeout`), 5 percobaan dengan jeda 1, 2, 4, 8 detik, lalu gagal bersih (2.6.2,
+  `LockRetry`). DDL yang antre di belakang transaksi panjang menahan semua penulis tabel itu (PG: `CREATE TRIGGER`
+  butuh SHARE ROW EXCLUSIVE; MariaDB: metadata lock eksklusif), jadi penulis tertahan paling lama 2 detik per
+  percobaan. Sama untuk tabel log (`CREATE` / hapus) dan untuk `ALTER TABLE .. DISABLE TRIGGER` saat salin ke tujuan
+  yang punya trigger aplikasi; baris dibaca dari asal dulu, lalu ditulis per 500 baris dalam transaksi tujuan pendek,
+  sehingga kunci ALTER tidak ditahan selama membaca asal. Diuji `MoveLockWaitIT` (sebelum: penulis tertahan 5 detik
+  saat pasang, 7,8 detik saat salin; sesudah: 2 detik).
 - Kejar: log dibaca per 5.000 urut id, dedup (tabel, pk), baris dibaca ulang dari asal per 500 PK lalu upsert ke
   tujuan, atau dihapus dari tujuan bila tidak ada lagi di asal (`TenantRows.recopy`: upsert induk dulu, hapus anak
   dulu); id yang diproses dihapus satu per satu (READ COMMITTED, tanpa gap lock).
@@ -238,7 +244,7 @@ tabel baru di tengah pindah; koneksi tujuan putus (pool ditutup, bukan toxiproxy
   memegang beberapa tabel tenant bisa menjadi korban deadlock metadata lock (`SQLTransactionRollbackException`, MariaDB
   selalu mengorbankan DML, bukan DDL). Hanya terjadi di dua saat: pasang (awal pindah) dan lepas (cutover / gagal);
   di IT penulis banjir 200 baris per transaksi: 3 dari 25 transaksi. Transaksi aplikasi harus bisa diulang (retry
-  deadlock), seperti untuk deadlock InnoDB biasa. PostgreSQL tidak terkena (antrean kunci, `lock_timeout` 5 detik).
+  deadlock), seperti untuk deadlock InnoDB biasa. PostgreSQL tidak terkena (antrean kunci, `lock_timeout` 2 detik).
 - Tabel induk yang ditulis setelah tabelnya lewat salin keyset: baris anak yang induknya belum ada di tujuan dilewati
   (WARN, savepoint per baris di chunk itu) lalu disusulkan lewat log perubahan.
 - Syarat tenant yang dipakai trigger: kolom pertama syarat (`kolom = ?`, `kolom IN (?)`, `kolom = ANY(?)`), tanpa `OR`.

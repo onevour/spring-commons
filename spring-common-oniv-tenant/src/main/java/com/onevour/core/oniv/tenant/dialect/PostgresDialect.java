@@ -94,6 +94,17 @@ public class PostgresDialect implements DatabaseDialect {
         return "ALTER TABLE " + quote(table) + " ENABLE TRIGGER USER";
     }
 
+    // ** SET LOCAL: hanya transaksi ini; ALTER TABLE yang antre di belakang transaksi lain menahan semua penulis tabel
+    @Override
+    public List<String> ddlLockTimeout(java.time.Duration lock) {
+        return java.util.Collections.singletonList("SET LOCAL lock_timeout = " + lock.toMillis());
+    }
+
+    @Override
+    public List<String> resetDdlLockTimeout() {
+        return java.util.Collections.singletonList("SET LOCAL lock_timeout TO DEFAULT");
+    }
+
     @Override
     public void advanceSequences(java.sql.Connection connection, String table) throws java.sql.SQLException {
         java.util.Map<String, String> sequences = new java.util.LinkedHashMap<>();

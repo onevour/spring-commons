@@ -56,14 +56,22 @@ public class TenantRows {
     /** baris per chunk keyset; {@link #CHUNK} kecuali di test */
     private final int chunk;
 
+    /** jeda antar percobaan mematikan trigger tujuan yang menunggu kunci; diganti di test */
+    private final LockRetry.Sleeper sleeper;
+
     public TenantRows(DatabaseDialect dialect, TenantDataMover mover) {
         this(dialect, mover, CHUNK);
     }
 
     TenantRows(DatabaseDialect dialect, TenantDataMover mover, int chunk) {
+        this(dialect, mover, chunk, LockRetry.THREAD);
+    }
+
+    TenantRows(DatabaseDialect dialect, TenantDataMover mover, int chunk, LockRetry.Sleeper sleeper) {
         this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.mover = Objects.requireNonNull(mover, "mover");
         this.chunk = chunk;
+        this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
     }
 
     /**
@@ -224,18 +232,19 @@ public class TenantRows {
                     names.add(column);
                 }
                 try (PreparedStatement insert = to.prepareStatement(insertSql(name, names))) {
-                    int pending = 0;
+                    // ** baca satu batch dulu, baru buka transaksi tujuan: kunci ALTER TABLE tidak ditahan selama membaca asal
+                    List<Object[]> batch = new ArrayList<>(BATCH);
                     while (rows.next()) {
-                        if (pending == 0) begin(to, name, triggers);
-                        for (int i = 0; i < columns.size(); i++) insert.setObject(i + 1, rows.getObject(columns.get(i)));
-                        insert.addBatch();
+                        Object[] values = new Object[columns.size()];
+                        for (int i = 0; i < columns.size(); i++) values[i] = rows.getObject(columns.get(i));
+                        batch.add(values);
                         copied++;
-                        if (++pending == BATCH) {
-                            commit(to, insert, name, triggers);
-                            pending = 0;
+                        if (batch.size() == BATCH) {
+                            write(to, insert, name, triggers, batch);
+                            batch.clear();
                         }
                     }
-                    if (pending > 0) commit(to, insert, name, triggers);
+                    if (!batch.isEmpty()) write(to, insert, name, triggers, batch);
                 }
             }
         }
@@ -251,10 +260,33 @@ public class TenantRows {
         return copied;
     }
 
-    /** awal transaksi batch: sesi disiapkan aplikasi, trigger aplikasi dimatikan untuk transaksi ini saja */
+    /**
+     * awal transaksi batch: sesi disiapkan aplikasi, trigger aplikasi dimatikan untuk transaksi ini saja. ALTER TABLE
+     * menunggu kunci paling lama {@link LockRetry#LOCK} lalu dicoba lagi: ALTER yang antre di belakang transaksi panjang
+     * tenant lain di database tujuan menahan semua penulis tabel itu. Dipanggil tanpa tulisan tujuan yang belum commit.
+     */
     private void begin(Connection to, String table, boolean triggers) throws SQLException {
-        mover.prepare(to);
-        if (triggers) execute(to, Collections.singletonList(dialect.disableTriggers(table)));
+        if (!triggers) {
+            mover.prepare(to);
+            return;
+        }
+        LockRetry.run("matikan trigger tabel " + table + " di database tujuan", () -> {
+            mover.prepare(to);
+            execute(to, dialect.ddlLockTimeout(LockRetry.LOCK));
+            execute(to, Collections.singletonList(dialect.disableTriggers(table)));
+            execute(to, dialect.resetDdlLockTimeout());
+        }, () -> rollback(to), sleeper);
+    }
+
+    /** satu batch yang sudah dibaca: transaksi tujuan pendek, hanya selama baris ditulis */
+    private void write(Connection to, PreparedStatement insert, String table, boolean triggers, List<Object[]> batch)
+            throws SQLException {
+        begin(to, table, triggers);
+        for (Object[] values : batch) {
+            for (int i = 0; i < values.length; i++) insert.setObject(i + 1, values[i]);
+            insert.addBatch();
+        }
+        commit(to, insert, table, triggers);
     }
 
     private void commit(Connection to, PreparedStatement insert, String table, boolean triggers) throws SQLException {
@@ -751,17 +783,30 @@ public class TenantRows {
                            PreparedStatement insert, Object[][] tail, boolean careful) throws SQLException {
         String name = table.getName();
         mover.prepare(from);
-        begin(to, name, shape.triggers);
-        int[] pending = {0};
-        long[] skipped = {0};
+        // ** chunk dibaca dulu, lalu ditulis per batch dalam transaksi tujuan pendek: kunci ALTER TABLE (trigger tujuan
+        // dimatikan) tidak ditahan selama membaca asal. Upsert, jadi batch yang sudah commit aman diulang.
+        List<Object[]> buffered = new ArrayList<>();
         long rows = TenantCursor.forEach(from, sql, statement -> {
             int next = bindAll(from, statement, table.getParams(), 0);
             next = bindValues(statement, after, next);
             statement.setInt(next + 1, chunk);
         }, row -> {
-            for (int i = 0; i < shape.columns.size(); i++) insert.setObject(i + 1, row.getObject(i + 1));
+            Object[] values = new Object[shape.columns.size()];
+            for (int i = 0; i < values.length; i++) values[i] = row.getObject(i + 1);
             tail[0] = shape.keyOf(row);
-            if (careful) {
+            buffered.add(values);
+        });
+        from.commit();
+        long[] skipped = {0};
+        for (int start = 0; start < buffered.size(); start += BATCH) {
+            List<Object[]> batch = buffered.subList(start, Math.min(buffered.size(), start + BATCH));
+            begin(to, name, shape.triggers);
+            for (Object[] values : batch) {
+                for (int i = 0; i < values.length; i++) insert.setObject(i + 1, values[i]);
+                if (!careful) {
+                    insert.addBatch();
+                    continue;
+                }
                 java.sql.Savepoint savepoint = to.setSavepoint();
                 try {
                     insert.executeUpdate();
@@ -771,18 +816,11 @@ public class TenantRows {
                     to.rollback(savepoint);
                     skipped[0]++;
                 }
-                return;
             }
-            insert.addBatch();
-            if (++pending[0] == BATCH) {
-                insert.executeBatch();
-                pending[0] = 0;
-            }
-        });
-        if (pending[0] > 0) insert.executeBatch();
-        if (shape.triggers) execute(to, Collections.singletonList(dialect.enableTriggers(name)));
-        to.commit();
-        from.commit();
+            if (!careful) insert.executeBatch();
+            if (shape.triggers) execute(to, Collections.singletonList(dialect.enableTriggers(name)));
+            to.commit();
+        }
         if (skipped[0] > 0) {
             log.warn("tabel {}: {} baris dilewati karena induknya belum ada di tujuan (ditulis di tengah salin), disusulkan "
                     + "lewat log perubahan", name, skipped[0]);
@@ -838,22 +876,28 @@ public class TenantRows {
         String sql = "SELECT * FROM " + dialect.quote(name) + where(table, shape.match(keys.size()));
         java.util.Set<String> found = new java.util.HashSet<>();
         mover.prepare(from);
+        // ** baris dibaca dulu: transaksi tujuan (dan kunci ALTER TABLE) hanya selama menulis
+        List<Object[]> buffered = new ArrayList<>();
+        long rows = TenantCursor.forEach(from, sql, statement -> {
+            int next = bindAll(from, statement, table.getParams(), 0);
+            for (List<Object> key : keys) next = bindValues(statement, key, next);
+        }, row -> {
+            Object[] values = new Object[shape.columns.size()];
+            for (int i = 0; i < values.length; i++) values[i] = row.getObject(i + 1);
+            buffered.add(values);
+            found.add(KeyShape.text(Arrays.asList(shape.keyOf(row))));
+        });
+        from.commit();
         begin(to, name, shape.triggers);
-        long rows;
         try (PreparedStatement insert = to.prepareStatement(dialect.upsert(dialect.quote(name), shape.quotedColumns, shape.quotedKey))) {
-            rows = TenantCursor.forEach(from, sql, statement -> {
-                int next = bindAll(from, statement, table.getParams(), 0);
-                for (List<Object> key : keys) next = bindValues(statement, key, next);
-            }, row -> {
-                for (int i = 0; i < shape.columns.size(); i++) insert.setObject(i + 1, row.getObject(i + 1));
+            for (Object[] values : buffered) {
+                for (int i = 0; i < values.length; i++) insert.setObject(i + 1, values[i]);
                 insert.addBatch();
-                found.add(KeyShape.text(Arrays.asList(shape.keyOf(row))));
-            });
+            }
             if (rows > 0) insert.executeBatch();
         }
         if (shape.triggers) execute(to, Collections.singletonList(dialect.enableTriggers(name)));
         to.commit();
-        from.commit();
         for (List<Object> key : keys) {
             if (!found.contains(KeyShape.text(key))) gone.add(key);
         }

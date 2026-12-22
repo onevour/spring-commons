@@ -85,6 +85,19 @@ public interface DatabaseDialect {
     }
 
     /**
+     * batas tunggu kunci untuk DDL berikutnya di transaksi ini (mis. {@link #disableTriggers}); engine tanpa DDL
+     * transaksional mengembalikan kosong
+     */
+    default List<String> ddlLockTimeout(java.time.Duration lock) {
+        return java.util.Collections.emptyList();
+    }
+
+    /** kembalikan batas tunggu kunci transaksi ini ke nilai sesi setelah DDL dari {@link #ddlLockTimeout} */
+    default List<String> resetDdlLockTimeout() {
+        return java.util.Collections.emptyList();
+    }
+
+    /**
      * hapus paling banyak {@code ?} (parameter terakhir) baris tabel yang cocok {@code where} (null = semua baris);
      * dipakai hapus bertahap purge / bersihkan asal pindah DB, satu transaksi pendek per batch
      */

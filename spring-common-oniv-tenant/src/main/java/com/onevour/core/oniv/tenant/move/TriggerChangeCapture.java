@@ -18,11 +18,14 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -35,8 +38,9 @@ import java.util.regex.Pattern;
  * <li>trigger AFTER INSERT / UPDATE / DELETE per baris di setiap tabel tenant yang dikejar. Trigger hanya mencatat
  * baris tenant yang pindah (kolom tenant NEW atau OLD = tenant itu; UPDATE dicek keduanya), baris tenant lain tidak
  * menulis apa pun ke log;</li>
- * <li>dipasang dengan batas tunggu kunci pendek ({@value #LOCK_SECONDS} detik), dicoba {@value #ATTEMPTS} kali, lalu
- * gagal bersih: tabel yang sedang dipakai lama tidak tertahan di belakang DDL;</li>
+ * <li>dipasang dan dilepas per tabel dalam transaksi pendek dengan batas tunggu kunci pendek ({@link LockRetry#LOCK}),
+ * dicoba {@link LockRetry#ATTEMPTS} kali dengan jeda makin panjang, lalu gagal bersih: penulis tabel yang sedang dipakai
+ * transaksi panjang tidak tertahan lama di belakang DDL;</li>
  * <li>{@link #drain}: log dibaca per batch urut id, baris dibaca ulang dari asal ({@link TenantRows#recopy}), lalu id
  * yang sudah diproses dihapus dari log (id satu per satu, bukan rentang: transaksi yang commit belakangan tidak
  * hilang);</li>
@@ -58,10 +62,6 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
     /** awalan nama trigger; diikuti hash tenant key */
     static final String PREFIX = "oniv_mv_";
 
-    static final int LOCK_SECONDS = 5;
-
-    static final int ATTEMPTS = 3;
-
     /** kolom tenant di awal syarat baris: {@code company_id = ?}, {@code "company_id" IN (?)}, {@code company_id = ANY(?)} */
     private static final Pattern FILTER = Pattern.compile(
             "^\\s*[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\\s*(?:=\\s*\\?|IN\\s*\\(\\s*\\?\\s*\\)|=\\s*ANY\\s*\\(\\s*\\?\\s*\\))",
@@ -79,7 +79,7 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
 
     private final DatabaseDialect dialect;
     private final boolean postgres;
-    private final Sleeper sleeper;
+    private final LockRetry.Sleeper sleeper;
 
     public TriggerChangeCapture(DatabaseDialect dialect) {
         this(dialect, duration -> Thread.sleep(duration.toMillis()));
@@ -88,7 +88,7 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
     public TriggerChangeCapture(DatabaseDialect dialect, Sleeper sleeper) {
         this.dialect = dialect;
         this.postgres = dialect instanceof PostgresDialect;
-        this.sleeper = sleeper;
+        this.sleeper = sleeper::sleep;
     }
 
     /** kolom tenant dan nilainya; kolom null = semua baris tabel */
@@ -218,10 +218,14 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
         try (Connection connection = source.getConnection()) {
             ddlSession(connection, true);
             List<String[]> triggers = triggers(connection, name);
+            Map<String, List<String>> byTable = new LinkedHashMap<>();
             for (String[] trigger : triggers) {
-                execute(connection, postgres ? "DROP TRIGGER IF EXISTS " + DatabaseDialect.requireIdentifier(trigger[1]) + " ON "
-                        + dialect.quote(trigger[0])
+                byTable.computeIfAbsent(trigger[0], table -> new ArrayList<>()).add(postgres
+                        ? "DROP TRIGGER IF EXISTS " + DatabaseDialect.requireIdentifier(trigger[1]) + " ON " + dialect.quote(trigger[0])
                         : "DROP TRIGGER IF EXISTS " + dialect.quote(trigger[1]));
+            }
+            for (Map.Entry<String, List<String>> table : byTable.entrySet()) {
+                ddl(connection, "lepas trigger pindah DB tabel " + table.getKey(), table.getValue());
             }
             if (logExists(connection)) {
                 try (PreparedStatement delete = connection.prepareStatement("DELETE FROM " + LOG + " WHERE tenant_key = ?")) {
@@ -230,8 +234,10 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
                 }
                 // ** pindah lain di database yang sama masih memakai log dan fungsi
                 if (triggers(connection, PREFIX).isEmpty()) {
-                    execute(connection, "DROP TABLE IF EXISTS " + LOG);
-                    if (postgres) execute(connection, "DROP FUNCTION IF EXISTS " + FUNCTION + "()");
+                    List<String> drop = new ArrayList<>();
+                    drop.add("DROP TABLE IF EXISTS " + LOG);
+                    if (postgres) drop.add("DROP FUNCTION IF EXISTS " + FUNCTION + "()");
+                    ddl(connection, "hapus log pindah DB", drop);
                 }
             }
             ddlSession(connection, false);
@@ -254,15 +260,17 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
 
     private void ensureLog(Connection connection) throws SQLException {
         if (postgres) {
-            execute(connection, "CREATE TABLE IF NOT EXISTS " + LOG + " (id BIGSERIAL PRIMARY KEY, tenant_key VARCHAR(128) NOT NULL, "
-                    + "table_name VARCHAR(64) NOT NULL, pk TEXT NOT NULL, op CHAR(1) NOT NULL, "
-                    + "created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)");
-            execute(connection, "CREATE INDEX IF NOT EXISTS ix_" + LOG + " ON " + LOG + " (tenant_key, id)");
-            execute(connection, postgresFunction(schema(connection)));
+            ddl(connection, "siapkan log pindah DB", Arrays.asList(
+                    "CREATE TABLE IF NOT EXISTS " + LOG + " (id BIGSERIAL PRIMARY KEY, tenant_key VARCHAR(128) NOT NULL, "
+                            + "table_name VARCHAR(64) NOT NULL, pk TEXT NOT NULL, op CHAR(1) NOT NULL, "
+                            + "created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+                    "CREATE INDEX IF NOT EXISTS ix_" + LOG + " ON " + LOG + " (tenant_key, id)",
+                    postgresFunction(schema(connection))));
         } else {
-            execute(connection, "CREATE TABLE IF NOT EXISTS " + LOG + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, "
-                    + "tenant_key VARCHAR(128) NOT NULL, table_name VARCHAR(64) NOT NULL, pk VARCHAR(4000) NOT NULL, "
-                    + "op CHAR(1) NOT NULL, created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY ix_" + LOG + " (tenant_key, id))");
+            ddl(connection, "siapkan log pindah DB", Collections.singletonList(
+                    "CREATE TABLE IF NOT EXISTS " + LOG + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, "
+                            + "tenant_key VARCHAR(128) NOT NULL, table_name VARCHAR(64) NOT NULL, pk VARCHAR(4000) NOT NULL, "
+                            + "op CHAR(1) NOT NULL, created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY ix_" + LOG + " (tenant_key, id))"));
         }
     }
 
@@ -353,34 +361,36 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
     private void install(Connection connection, String table, String name, String tenantKey, Filter filter, List<String> key)
             throws SQLException {
         List<String> sql = createTriggers(postgres ? schema(connection) : null, table, name, tenantKey, filter, key);
+        ddl(connection, "pasang trigger pindah DB tabel " + table, () -> {
+            if (partial(connection, table, name)) dropPartial(connection, table, name + "_" + hash(table));
+            for (String each : sql) execute(connection, each);
+        });
+    }
+
+    private void ddl(Connection connection, String what, List<String> sql) throws SQLException {
+        ddl(connection, what, () -> {
+            for (String each : sql) execute(connection, each);
+        });
+    }
+
+    /**
+     * DDL satu tabel dalam transaksi pendek (PostgreSQL: DDL transaksional, kunci dilepas saat commit) dengan batas
+     * tunggu kunci {@link LockRetry#LOCK}; menunggu lebih lama = rollback, jeda makin panjang, coba lagi. MariaDB: DDL
+     * commit sendiri, batas tunggu metadata lock lewat lock_wait_timeout sesi, dikembalikan setelahnya.
+     */
+    private void ddl(Connection connection, String what, LockRetry.Attempt statements) throws SQLException {
         boolean auto = connection.getAutoCommit();
-        for (int attempt = 1; ; attempt++) {
-            try {
+        try {
+            if (!postgres) execute(connection, "SET SESSION lock_wait_timeout = " + LockRetry.LOCK.getSeconds());
+            LockRetry.run(what, () -> {
                 connection.setAutoCommit(false);
-                if (postgres) execute(connection, "SET LOCAL lock_timeout = '" + LOCK_SECONDS + "s'");
-                else execute(connection, "SET SESSION lock_wait_timeout = " + LOCK_SECONDS);
-                if (partial(connection, table, name)) dropPartial(connection, table, name + "_" + hash(table));
-                for (String each : sql) execute(connection, each);
+                if (postgres) execute(connection, "SET LOCAL lock_timeout = " + LockRetry.LOCK.toMillis());
+                statements.run();
                 connection.commit();
-                return;
-            } catch (SQLException e) {
-                rollback(connection);
-                if (attempt >= ATTEMPTS || !TenantRows.timedOut(e) && !lockTimeout(e)) {
-                    throw new SQLException("trigger tabel " + table + " tidak bisa dipasang (" + attempt + " percobaan): " + e.getMessage(),
-                            e.getSQLState(), e);
-                }
-                log.warn("pasang trigger tabel {} menunggu kunci lebih dari {} detik, dicoba lagi ({}/{})", table, LOCK_SECONDS, attempt,
-                        ATTEMPTS);
-                try {
-                    sleeper.sleep(Duration.ofSeconds(1));
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new SQLException("pasang trigger dihentikan", interrupted);
-                }
-            } finally {
-                if (!postgres) execute(connection, "SET SESSION lock_wait_timeout = DEFAULT");
-                connection.setAutoCommit(auto);
-            }
+            }, () -> rollback(connection), sleeper);
+        } finally {
+            if (!postgres) execute(connection, "SET SESSION lock_wait_timeout = DEFAULT");
+            connection.setAutoCommit(auto);
         }
     }
 
@@ -516,11 +526,6 @@ public class TriggerChangeCapture extends ChangeCapture.Draining {
         if ("I".equals(code)) return Op.INSERT;
         if ("D".equals(code)) return Op.DELETE;
         return Op.UPDATE;
-    }
-
-    /** MariaDB 1205 = tunggu kunci (juga metadata lock) lewat batas */
-    private static boolean lockTimeout(SQLException e) {
-        return e.getErrorCode() == 1205 || "55P03".equals(e.getSQLState());
     }
 
     private static void execute(Connection connection, String sql) throws SQLException {
