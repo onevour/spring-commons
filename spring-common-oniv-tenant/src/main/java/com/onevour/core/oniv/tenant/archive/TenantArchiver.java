@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.dialect.DatabaseDialect;
+import com.onevour.core.oniv.tenant.move.LockRetry;
 import com.onevour.core.oniv.tenant.move.MovePurpose;
 import com.onevour.core.oniv.tenant.move.TenantCursor;
 import com.onevour.core.oniv.tenant.move.TenantDataMover;
@@ -83,6 +84,7 @@ public class TenantArchiver {
     private final String application;
     private final Duration retention;
     private final Clock clock;
+    private final LockRetry.Sleeper sleeper;
     /** sumber tidak ditutup Jackson: sisa ciphertext tetap dibaca untuk hash */
     private final ObjectMapper json = new ObjectMapper().disable(com.fasterxml.jackson.core.JsonParser.Feature.AUTO_CLOSE_SOURCE);
     /** kunci data terbuka per arsip, untuk worker file (tidak memanggil Vault per file) */
@@ -90,6 +92,12 @@ public class TenantArchiver {
 
     public TenantArchiver(DatabaseDialect dialect, TenantDataMover mover, TenantArchiveStorage storage, ArchiveKeys keys,
                           ArchiveStore store, String application, Duration retention, Clock clock) {
+        this(dialect, mover, storage, keys, store, application, retention, clock, LockRetry.THREAD);
+    }
+
+    TenantArchiver(DatabaseDialect dialect, TenantDataMover mover, TenantArchiveStorage storage, ArchiveKeys keys,
+                   ArchiveStore store, String application, Duration retention, Clock clock, LockRetry.Sleeper sleeper) {
+        this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
         this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.mover = Objects.requireNonNull(mover, "mover");
         this.storage = Objects.requireNonNull(storage, "storage");
@@ -430,10 +438,7 @@ public class TenantArchiver {
             int pending = 0;
             while (iterator.hasNextValue()) {
                 Map<String, Object> row = iterator.nextValue();
-                if (pending == 0) {
-                    mover.prepare(connection);
-                    if (triggers) execute(connection, Collections.singletonList(dialect.disableTriggers(name)));
-                }
+                if (pending == 0) begin(connection, name, triggers);
                 for (int i = 0; i < names.size(); i++) bind(insert, i + 1, row.get(names.get(i)), types.get(i));
                 insert.addBatch();
                 rows++;
@@ -456,6 +461,32 @@ public class TenantArchiver {
         dialect.advanceSequences(connection, name);
         connection.commit();
         return rows;
+    }
+
+    /**
+     * awal transaksi batch: sesi disiapkan aplikasi, trigger aplikasi dimatikan untuk transaksi ini saja. ALTER TABLE
+     * menunggu kunci paling lama {@link LockRetry#LOCK} lalu dicoba lagi, sama seperti pindah DB: ALTER yang antre di
+     * belakang transaksi panjang tenant lain menahan semua penulis tabel itu. Dipanggil tanpa tulisan yang belum commit.
+     */
+    private void begin(Connection connection, String table, boolean triggers) throws SQLException {
+        if (!triggers) {
+            mover.prepare(connection);
+            return;
+        }
+        LockRetry.run("pulihkan arsip: matikan trigger tabel " + table, () -> {
+            mover.prepare(connection);
+            execute(connection, dialect.ddlLockTimeout(LockRetry.LOCK));
+            execute(connection, Collections.singletonList(dialect.disableTriggers(table)));
+            execute(connection, dialect.resetDdlLockTimeout());
+        }, () -> rollbackQuietly(connection), sleeper);
+    }
+
+    private static void rollbackQuietly(Connection connection) {
+        try {
+            connection.rollback();
+        } catch (SQLException e) {
+            log.warn("rollback setelah tunggu kunci gagal: {}", e.getMessage());
+        }
     }
 
     private void flush(Connection connection, PreparedStatement insert, String table, boolean triggers) throws SQLException {

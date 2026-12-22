@@ -1,5 +1,9 @@
 package com.onevour.core.oniv.tenant;
 
+import com.onevour.core.oniv.tenant.archive.ArchiveKeys;
+import com.onevour.core.oniv.tenant.archive.ArchiveStore;
+import com.onevour.core.oniv.tenant.archive.LocalArchiveStorage;
+import com.onevour.core.oniv.tenant.archive.TenantArchiver;
 import com.onevour.core.oniv.tenant.dialect.DatabaseDialect;
 import com.onevour.core.oniv.tenant.move.MovePurpose;
 import com.onevour.core.oniv.tenant.move.TenantDataMover;
@@ -10,6 +14,7 @@ import com.onevour.core.registry.model.RegistryTenant;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -18,10 +23,14 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,6 +62,9 @@ class MoveLockWaitIT {
     private static final long MAX_WRITER_WAIT_MS = 3_500;
 
     private final List<HikariDataSource> opened = new ArrayList<>();
+
+    @TempDir
+    Path archiveFolder;
 
     static Stream<String> servers() {
         return Stream.of("ONLINE_MOVE_IT_PG_URL", "ONLINE_MOVE_IT_MARIADB_URL");
@@ -120,7 +132,53 @@ class MoveLockWaitIT {
         assertTrue(writer.maxWait.get() < MAX_WRITER_WAIT_MS, "penulis tujuan tertahan " + writer.maxWait.get() + " ms");
     }
 
+    /** hanya PostgreSQL: pulihkan arsip mematikan trigger tujuan per batch, sama seperti salin pindah DB */
+    @ParameterizedTest
+    @MethodSource("servers")
+    void shouldNotHoldTargetWritersWhileRestoreDisablesTargetTriggers(String env) throws Exception {
+        Fixture f = fixture(env, true);
+        assumeTrue(f.postgres, "MariaDB tidak memakai ALTER TABLE .. DISABLE TRIGGER");
+        TenantTable table = TenantTable.rows("lk_doc", "company_id = ?", A);
+        TenantDataMover mover = new TenantDataMover() {
+            @Override
+            public List<TenantTable> tables(Connection connection, RoutedTenant tenant, MovePurpose purpose) {
+                return Collections.singletonList(table);
+            }
+        };
+        TenantArchiver archiver = new TenantArchiver(f.dialect, mover, new LocalArchiveStorage(archiveFolder), keys(),
+                new ArchiveStore(f.source), "it", Duration.ofDays(1), Clock.systemUTC());
+        ArchiveStore.Archive archive = archiver.archive(f.source, tenant(), () -> {
+        });
+
+        Writer writer = holdThenWrite(f.target, HOLD);
+        long started = System.nanoTime();
+        Map<String, Long> restored = archiver.restore(archive.getArchiveId(), f.target, tenant(), null);
+        long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        writer.stop();
+
+        System.out.println("[" + env + "] pulihkan arsip " + took + " ms, penulis tujuan tertahan maks " + writer.maxWait.get() + " ms");
+        assertEquals(Long.valueOf(SEED), restored.get("lk_doc"));
+        assertNull(writer.error.get());
+        assertTrue(writer.maxWait.get() < MAX_WRITER_WAIT_MS, "penulis tujuan tertahan " + writer.maxWait.get() + " ms");
+    }
+
     // ---------------------------------------------------------------- perlengkapan
+
+    private static ArchiveKeys keys() {
+        return new ArchiveKeys() {
+            @Override
+            public DataKey generate() {
+                byte[] key = new byte[32];
+                new java.security.SecureRandom().nextBytes(key);
+                return new DataKey(key, Base64.getEncoder().encodeToString(key));
+            }
+
+            @Override
+            public byte[] unwrap(String wrapped) {
+                return Base64.getDecoder().decode(wrapped);
+            }
+        };
+    }
 
     private static final int SEED = 1_200;
 
@@ -226,6 +284,7 @@ class MoveLockWaitIT {
     private static RoutedTenant tenant() {
         RegistryTenant registry = new RegistryTenant();
         registry.setTenantKey(A);
+        registry.setOnivTenantId("01M9SWEEK98DV3SVT9CEW8FTHT");
         registry.setStatus("ACTIVE");
         return new RoutedTenant(registry, null);
     }

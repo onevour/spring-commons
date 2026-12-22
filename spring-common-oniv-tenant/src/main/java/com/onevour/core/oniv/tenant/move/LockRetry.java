@@ -12,10 +12,10 @@ import java.time.Duration;
  * ({@link #backoff}); penulis aplikasi tertahan paling lama {@link #LOCK} per percobaan.
  */
 @Slf4j
-final class LockRetry {
+public final class LockRetry {
 
     /** batas tunggu kunci satu percobaan DDL */
-    static final Duration LOCK = Duration.ofSeconds(2);
+    public static final Duration LOCK = Duration.ofSeconds(2);
 
     /** percobaan sebelum gagal; jeda di antaranya 1, 2, 4, 8 detik */
     static final int ATTEMPTS = 5;
@@ -23,16 +23,16 @@ final class LockRetry {
     private static final Duration MAX_BACKOFF = Duration.ofSeconds(8);
 
     /** satu percobaan; dipanggil lagi dari awal setelah rollback */
-    interface Attempt {
+    public interface Attempt {
         void run() throws SQLException;
     }
 
     /** jeda antar percobaan; diganti di test */
-    interface Sleeper {
+    public interface Sleeper {
         void sleep(Duration duration) throws InterruptedException;
     }
 
-    static final Sleeper THREAD = duration -> Thread.sleep(duration.toMillis());
+    public static final Sleeper THREAD = duration -> Thread.sleep(duration.toMillis());
 
     private LockRetry() {
     }
@@ -48,7 +48,7 @@ final class LockRetry {
      * jalankan {@code attempt}; tunggu kunci lewat batas = {@code rollback} lalu coba lagi. Error lain, atau percobaan
      * habis, dilempar dengan nama pekerjaan dan jumlah percobaan.
      */
-    static void run(String what, Attempt attempt, Runnable rollback, Sleeper sleeper) throws SQLException {
+    public static void run(String what, Attempt attempt, Runnable rollback, Sleeper sleeper) throws SQLException {
         for (int tried = 1; ; tried++) {
             try {
                 attempt.run();
