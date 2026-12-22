@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -209,8 +210,309 @@ class TenantMoveServiceTest {
         assertThat(store.find("4-B").get().getStage()).isEqualTo(MoveStage.DONE);
     }
 
+    // ---------------------------------------------------------------- pindah online
+
+    /** jam yang bisa dimajukan test */
+    static final class MovableClock extends Clock {
+        final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000);
+
+        @Override
+        public ZoneOffset getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(java.time.ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(now.get());
+        }
+
+        void advance(java.time.Duration duration) {
+            now.addAndGet(duration.toMillis());
+        }
+    }
+
+    /** penangkap palsu: sisa perubahan diatur test */
+    final class FakeCapture implements ChangeCapture {
+        long pending;
+        List<Map<String, List<List<Object>>>> rounds = new ArrayList<>();
+        Set<String> installedNext = new java.util.HashSet<>();
+
+        @Override
+        public Set<String> start(DataSource source, DataSource target, RoutedTenant tenant, List<TenantTable> tables) {
+            events.add("capture start " + name(source));
+            Set<String> installed = installedNext;
+            installedNext = new java.util.HashSet<>();
+            return installed;
+        }
+
+        @Override
+        public void copied(DataSource source, DataSource target, RoutedTenant tenant) {
+            events.add("capture copied");
+        }
+
+        @Override
+        public long catchUp(DataSource source, DataSource target, RoutedTenant tenant, Applier applier) {
+            if (rounds.isEmpty()) return 0;
+            Map<String, List<List<Object>>> changes = rounds.remove(0);
+            applier.recopy(changes);
+            return changes.size();
+        }
+
+        @Override
+        public long pending(DataSource source, DataSource target, RoutedTenant tenant) {
+            return pending;
+        }
+
+        @Override
+        public boolean awaitCaughtUp(DataSource source, DataSource target, RoutedTenant tenant, Applier applier, java.time.Duration timeout) {
+            events.add("capture drained");
+            pending = 0;
+            return true;
+        }
+
+        @Override
+        public void stop(DataSource source, DataSource target, RoutedTenant tenant) {
+            events.add("capture stop " + name(source));
+        }
+    }
+
+    private final MovableClock clock = new MovableClock();
+    private final FakeCapture capture = new FakeCapture();
+    private final List<java.util.function.Consumer<java.time.Duration>> onSleep = new ArrayList<>();
+    private final List<Map<String, List<List<Object>>>> recopied = new ArrayList<>();
+    private Runnable duringCutover = () -> { };
+
+    private final TenantRows onlineRows = new TenantRows(Engine.MARIADB.getDialect(), new TenantDataMover() {
+    }) {
+        @Override
+        public List<TenantTable> copyTables(DataSource source, RoutedTenant tenant) {
+            return java.util.Collections.singletonList(TenantTable.rows("orders", "company_id = ?", "4"));
+        }
+
+        @Override
+        public long copyOnline(DataSource source, DataSource target, RoutedTenant tenant, CopyProgress progress,
+                               java.util.function.Predicate<TenantTable> captured) {
+            events.add("copy online " + name(source) + " -> " + name(target));
+            if (progress.tables().isEmpty()) {
+                MoveTableProgress orders = MoveTableProgress.of("orders", 0, MoveTableProgress.Mode.KEYSET);
+                orders.setRowsCopied(42);
+                orders.setDone(true);
+                progress.save(orders);
+            }
+            return 42;
+        }
+
+        @Override
+        public long recopy(DataSource source, DataSource target, RoutedTenant tenant, Map<String, List<List<Object>>> changes) {
+            recopied.add(changes);
+            return changes.size();
+        }
+
+        @Override
+        public long cutover(DataSource source, DataSource target, RoutedTenant tenant, CopyProgress progress, CutoverGuard guard) {
+            events.add("cutover rows");
+            duringCutover.run();
+            guard.checkpoint();
+            return 0;
+        }
+
+        @Override
+        public long remove(DataSource dataSource, RoutedTenant tenant) {
+            events.add("remove " + name(dataSource));
+            return 0;
+        }
+    };
+
+    private final TenantMoveService online = new TenantMoveService(routing, catalog, pools, creator, schema, onlineRows, store,
+            Runnable::run, duration -> {
+        clock.advance(duration);
+        new ArrayList<>(onSleep).forEach(each -> each.accept(duration));
+    }, clock, capture, new MoveLimits());
+
+    /** oniv: setelah READY catat MOVING lalu POST cutover */
+    private void onivCutsOverWhenReady() {
+        when(routing.evict("4-A")).thenReturn(Optional.of(tenant(source, RegistryMove.MOVING)));
+        onSleep.add(duration -> {
+            if (store.find("4-A").get().getStage() == MoveStage.SYNCING && RegistryMove.MOVING.equals(statusOf()) == false
+                    && TenantMoveService.READY.equals(statusOf())) {
+                online.cutover(tenant(source, RegistryMove.MOVING));
+                when(routing.evict("4-A")).thenReturn(Optional.of(tenant(target, RegistryMove.DONE)));
+            }
+        });
+    }
+
+    private String statusOf() {
+        return online.status("4-A").get().getMoveStatus();
+    }
+
+    @Test
+    void shouldSyncWhileActiveThenCutOverSwitchAndClean() {
+        // Arrange
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        capture.rounds.add(Map.of("orders", List.of(List.of(1L)), "ignored", List.of(List.of(2L))));
+        List<String> seen = new ArrayList<>();
+        onSleep.add(duration -> seen.add(statusOf()));
+        onivCutsOverWhenReady();
+
+        // Act
+        online.move(tenant(source, null), payload(target), true);
+
+        // Assert: penangkap dipasang sebelum salin, dilepas sebelum asal dibersihkan
+        assertThat(events).containsSubsequence("remove n2-dedicated/csa_4_a", "capture start n1-shared/csa_shared",
+                "copy online n1-shared/csa_shared -> n2-dedicated/csa_4_a", "capture copied", "capture drained", "cutover rows",
+                "capture stop n1-shared/csa_shared", "remove n1-shared/csa_shared");
+        assertThat(seen).contains(TenantMoveService.READY);
+        // hanya tabel keyset yang disalin ulang
+        assertThat(recopied).containsExactly(Map.of("orders", List.of(List.of(1L))));
+        MoveRecord record = store.find("4-A").get();
+        assertThat(record.getStage()).isEqualTo(MoveStage.DONE);
+        assertThat(record.getRowsCopied()).isEqualTo(42);
+        assertThat(store.tables("4-A")).isEmpty();
+        assertThat(statusOf()).isEqualTo(RegistryMove.DONE);
+    }
+
+    @Test
+    void shouldReportSyncingWithProgressAndRefuseEarlyCutover() {
+        // Arrange: salin belum selesai
+        MoveRecord record = MoveRecord.startOnline("4-A", source, target, 1);
+        record.setRowsCopied(10);
+        record.setTablesTotal(3);
+        record.setTablesDone(1);
+        record.setPendingChanges(7);
+        store.save(record);
+
+        // Act
+        var status = online.status("4-A").get();
+        TenantDatabaseException early = catchThrowableOfType(() -> online.cutover(tenant(source, RegistryMove.MOVING)),
+                TenantDatabaseException.class);
+        record.setSynced(true);
+        when(routing.evict("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        TenantDatabaseException notMoving = catchThrowableOfType(() -> online.cutover(tenant(source, null)),
+                TenantDatabaseException.class);
+
+        // Assert
+        assertThat(status.getMoveStatus()).isEqualTo(TenantMoveService.SYNCING);
+        assertThat(status.getDbKey()).isEqualTo("n1-shared");
+        assertThat(status.getMoveProgress().getRowsCopied()).isEqualTo(10);
+        assertThat(status.getMoveProgress().getTablesDone()).isEqualTo(1);
+        assertThat(status.getMoveProgress().getPendingChanges()).isEqualTo(7);
+        assertThat(early.getStatus()).isEqualTo(409);
+        assertThat(notMoving.getStatus()).isEqualTo(409);
+        assertThat(online.status("4-A").get().getMoveStatus()).isEqualTo(TenantMoveService.READY);
+        assertThat(online.isSyncing("4-A")).isTrue();
+    }
+
+    @Test
+    void shouldFailWhenChangesDoNotCatchUpWithinLimit() {
+        // Arrange: penulis yang tidak pernah reda
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        capture.pending = 50_000;
+
+        // Act
+        online.move(tenant(source, null), payload(target), true);
+
+        // Assert: penangkap dilepas, salinan tujuan dibuang, tenant tetap di asal
+        MoveRecord record = store.find("4-A").get();
+        assertThat(record.getStage()).isEqualTo(MoveStage.FAILED);
+        assertThat(record.getError()).contains("perubahan tidak terkejar");
+        assertThat(events).endsWith("capture stop n1-shared/csa_shared", "remove n2-dedicated/csa_4_a");
+        assertThat(online.status("4-A").get().getDbKey()).isEqualTo("n1-shared");
+        assertThat(online.isSyncing("4-A")).isFalse();
+    }
+
+    @Test
+    void shouldAbortCutoverThatExceedsMaintenanceLimit() {
+        // Arrange
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, RegistryMove.MOVING)));
+        onivCutsOverWhenReady();
+        duringCutover = () -> clock.advance(java.time.Duration.ofMinutes(11));
+
+        // Act
+        online.move(tenant(source, null), payload(target), true);
+
+        // Assert
+        MoveRecord record = store.find("4-A").get();
+        assertThat(record.getStage()).isEqualTo(MoveStage.FAILED);
+        assertThat(record.getError()).contains("batas maintenance 600 detik");
+        assertThat(events).contains("capture stop n1-shared/csa_shared");
+        assertThat(events).doesNotContain("remove n1-shared/csa_shared");
+        assertThat(online.status("4-A").get().getMoveStatus()).isEqualTo(RegistryMove.FAILED);
+    }
+
+    @Test
+    void shouldResumeSyncingAfterRestartAndRecopyTableWhoseTriggerWasLost() {
+        // Arrange: SYNCING dengan progres; trigger tabel orders hilang selama aplikasi mati
+        MoveRecord record = MoveRecord.startOnline("4-A", source, target, 1);
+        record.setSynced(true);
+        store.save(record);
+        MoveTableProgress orders = MoveTableProgress.of("orders", 0, MoveTableProgress.Mode.KEYSET);
+        orders.setRowsCopied(42);
+        orders.setLastPk("[\"42\"]");
+        orders.setDone(true);
+        store.saveTable("4-A", orders);
+        capture.installedNext.add("orders");
+        MoveRecord failed = MoveRecord.startOnline("4-B", source, target, 1);
+        failed.setTenantKey("4-B");
+        failed.setStage(MoveStage.FAILED);
+        failed.setUpdatedAt(clock.millis());
+        store.save(failed);
+        when(routing.require("4-A")).thenReturn(tenant(source, null));
+        when(routing.find("4-A")).thenReturn(Optional.of(tenant(source, null)));
+        when(routing.find("4-B")).thenReturn(Optional.of(tenant(source, null)));
+        onivCutsOverWhenReady();
+
+        // Act
+        online.recover();
+
+        // Assert: tidak dibatalkan; asal tidak dibersihkan dari awal; tabel disalin ulang; sisa trigger 4-B dilepas
+        assertThat(events.get(0)).isEqualTo("capture stop n1-shared/csa_shared");
+        assertThat(events).doesNotContain("remove n2-dedicated/csa_4_a");
+        assertThat(events).containsSubsequence("capture start n1-shared/csa_shared", "copy online n1-shared/csa_shared -> n2-dedicated/csa_4_a");
+        assertThat(store.find("4-A").get().getStage()).isEqualTo(MoveStage.DONE);
+    }
+
+    @Test
+    void shouldRefuseOnlineMoveWithoutChangeCapture() {
+        TenantDatabaseException e = catchThrowableOfType(() -> service.move(tenant(source, null), payload(target), true),
+                TenantDatabaseException.class);
+        assertThat(e.getStatus()).isEqualTo(404);
+        assertThat(store.find("4-A")).isEmpty();
+    }
+
     static class InMemoryStore implements MoveStore {
         final Map<String, MoveRecord> records = new LinkedHashMap<>();
+        final Map<String, Map<String, MoveTableProgress>> tables = new LinkedHashMap<>();
+
+        @Override
+        public List<MoveTableProgress> tables(String tenantKey) {
+            List<MoveTableProgress> list = new ArrayList<>(tables.getOrDefault(tenantKey, Map.of()).values());
+            list.sort(java.util.Comparator.comparingInt(MoveTableProgress::getOrdinal));
+            return list;
+        }
+
+        @Override
+        public void saveTable(String tenantKey, MoveTableProgress progress) {
+            tables.computeIfAbsent(tenantKey, k -> new LinkedHashMap<>()).put(progress.getTableName(), progress);
+        }
+
+        @Override
+        public void clearTables(String tenantKey) {
+            tables.remove(tenantKey);
+        }
+
+        @Override
+        public List<MoveRecord> failedOnline(long since) {
+            return records.values().stream().filter(r -> r.isOnline() && r.getStage() == MoveStage.FAILED && r.getUpdatedAt() >= since)
+                    .collect(Collectors.toList());
+        }
 
         @Override
         public Optional<MoveRecord> find(String tenantKey) {

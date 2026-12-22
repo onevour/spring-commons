@@ -108,6 +108,21 @@ public class PostgresDialect implements DatabaseDialect {
         }
     }
 
+    // ** primary key saja yang jadi target konflik; tabel yang semua kolomnya primary key cukup DO NOTHING
+    @Override
+    public String upsert(String quotedTable, List<String> quotedColumns, List<String> quotedKey) {
+        StringBuilder set = new StringBuilder();
+        for (String column : quotedColumns) {
+            if (quotedKey.contains(column)) continue;
+            if (set.length() > 0) set.append(", ");
+            set.append(column).append(" = EXCLUDED.").append(column);
+        }
+        String action = set.length() == 0 ? "DO NOTHING" : "DO UPDATE SET " + set;
+        return "INSERT INTO " + quotedTable + " (" + String.join(", ", quotedColumns) + ") VALUES ("
+                + String.join(", ", java.util.Collections.nCopies(quotedColumns.size(), "?")) + ") ON CONFLICT ("
+                + String.join(", ", quotedKey) + ") " + action;
+    }
+
     // ** PostgreSQL tidak punya DELETE .. LIMIT: batasi lewat ctid (tidak butuh primary key)
     @Override
     public String deleteBatch(String quotedTable, String where) {

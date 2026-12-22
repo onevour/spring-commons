@@ -124,11 +124,31 @@ class ProvisioningControllerTest {
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
                         .contentType(MediaType.APPLICATION_JSON).content("{\"database\":{\"key\":\"n2\",\"name\":\"x\"}}"))
                 .andExpect(status().isAccepted());
-        verify(moves).move(eq(tenant), any());
+        verify(moves).move(eq(tenant), any(), eq(false));
         mvc.perform(put("/api/internal/provisioning/tenants/4-A/codes").header(ProvisioningKeyGuard.HEADER, KEY)
                         .contentType(MediaType.APPLICATION_JSON).content("{\"company_code\":\"4\",\"site_code\":\"JTS0011\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.site_id").value("JTS0011"));
+    }
+
+    @Test
+    void shouldStartOnlineMoveAndAcceptCutover() throws Exception {
+        // Arrange
+        RegistryTenant registry = new RegistryTenant();
+        registry.setTenantKey("4-A");
+        RoutedTenant tenant = new RoutedTenant(registry, null);
+        when(service.require("4-A")).thenReturn(tenant);
+
+        // Act + Assert
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"database\":{\"key\":\"n2\",\"name\":\"x\"},\"online\":true}"))
+                .andExpect(status().isAccepted());
+        verify(moves).move(eq(tenant), any(), eq(true));
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/move/cutover").header(ProvisioningKeyGuard.HEADER, KEY))
+                .andExpect(status().isAccepted());
+        verify(moves).cutover(tenant);
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/move/cutover").header(ProvisioningKeyGuard.HEADER, "salah"))
+                .andExpect(status().is4xxClientError());
     }
 
     @Test

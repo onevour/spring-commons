@@ -98,6 +98,28 @@ public interface DatabaseDialect {
     /** ukuran tabel (data + indeks, byte) dan perkiraan jumlah baris dari statistik engine; null = tabel tidak ada */
     long[] tableStats(java.sql.Connection connection, String table) throws java.sql.SQLException;
 
+    /**
+     * INSERT yang menimpa baris dengan primary key sama (salin bertahap pindah DB online): baris yang disalin ulang
+     * tidak gagal dan tidak ganda. Parameter {@code ?} urut {@code quotedColumns}.
+     *
+     * @param quotedKey kolom primary key (sudah dikutip), bagian dari {@code quotedColumns}
+     */
+    String upsert(String quotedTable, List<String> quotedColumns, List<String> quotedKey);
+
+    /**
+     * syarat keyset "baris sesudah primary key terakhir" untuk {@code ORDER BY quotedKey}; parameter dari
+     * {@link #keysetParams}. Baku: perbandingan row value {@code (a, b) > (?, ?)}.
+     */
+    default String keysetAfter(List<String> quotedKey) {
+        if (quotedKey.size() == 1) return quotedKey.get(0) + " > ?";
+        return "(" + String.join(", ", quotedKey) + ") > (" + String.join(", ", java.util.Collections.nCopies(quotedKey.size(), "?")) + ")";
+    }
+
+    /** nilai parameter {@link #keysetAfter} dari nilai primary key terakhir (urut kolom) */
+    default List<Object> keysetParams(List<Object> last) {
+        return last;
+    }
+
     /** naikkan sequence tabel sampai nilai terbesar hasil salin, supaya INSERT berikutnya tidak bentrok */
     default void advanceSequences(java.sql.Connection connection, String table) throws java.sql.SQLException {
     }

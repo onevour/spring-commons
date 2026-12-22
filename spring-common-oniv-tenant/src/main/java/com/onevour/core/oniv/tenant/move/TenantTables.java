@@ -22,7 +22,7 @@ public final class TenantTables {
      * tabel milik library di database utama (catatan pindah DB): bukan data tenant, tidak pernah dipindah, dan aplikasi
      * tidak perlu menyebutnya di aturan pindahnya sendiri
      */
-    public static final Set<String> LIBRARY_TABLES = Set.of(JdbcMoveStore.TABLE,
+    public static final Set<String> LIBRARY_TABLES = Set.of(JdbcMoveStore.TABLE, JdbcMoveStore.TABLES, TriggerChangeCapture.LOG,
             com.onevour.core.oniv.tenant.provisioning.FilePurgeQueue.TABLE,
             com.onevour.core.oniv.tenant.provisioning.PurgeStore.TABLE,
             com.onevour.core.oniv.tenant.provisioning.PurgeStore.TABLES,

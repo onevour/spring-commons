@@ -6,6 +6,7 @@ import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.TenantPools;
 import com.onevour.core.oniv.tenant.TenantRouting;
+import com.onevour.core.oniv.tenant.provisioning.NotSupportedException;
 import com.onevour.core.oniv.tenant.provisioning.TenantDatabaseCreator;
 import com.onevour.core.oniv.tenant.provisioning.TenantSchema;
 import com.onevour.core.oniv.tenant.provisioning.payload.TenantStatusResult;
@@ -15,9 +16,14 @@ import lombok.extern.slf4j.Slf4j;
 import javax.sql.DataSource;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -32,6 +38,21 @@ import java.util.concurrent.Executor;
  * </ol>
  * Gagal sebelum registry diganti = tenant tetap di asal dan salinan di tujuan dihapus. Setelah restart READ_ONLY /
  * COPYING ditandai FAILED; SWITCHING / CLEANING dilanjutkan.
+ * <p>
+ * Pindah online (2.6.0, body {@code online: true}), tenant tidak maintenance selama salin:
+ * <ol>
+ * <li>SYNCING: registry belum MOVING. Tujuan dibuat dan dimigrasi, penangkap perubahan ({@link ChangeCapture},
+ * trigger) dipasang sebelum salin keyset ({@link TenantRows#copyOnline}, bisa dilanjutkan), lalu perubahan dikejar
+ * berulang. GET status = SYNCING, lalu READY bila salin selesai dan sisa perubahan di bawah
+ * {@link MoveLimits#getReadyPending()}. Tidak READY dalam {@link MoveLimits#getCatchUpLimit()} = FAILED.</li>
+ * <li>CUTOVER: oniv mencatat MOVING lalu memanggil POST move/cutover. Tunggu semua instance melihat maintenance, kejar
+ * sisa perubahan sampai 0, salin tabel tanpa penangkap, cocokkan jumlah baris, naikkan sequence, lepas penangkap.
+ * Lebih lama dari {@link MoveLimits#getCutoverLimit()} = FAILED, tenant tetap di asal.</li>
+ * <li>SWITCHING / CLEANING seperti pindah biasa.</li>
+ * </ol>
+ * Restart: SYNCING lanjut dari progres per tabel (trigger yang hilang dipasang lagi, tabelnya disalin ulang), CUTOVER
+ * diulang. Gagal sebelum SWITCHING = penangkap dilepas, salinan di tujuan dihapus, FAILED; tenant tetap di asal.
+ * Aplikasi tidak boleh deploy migrasi skema selama tenant {@link #isSyncing}.
  */
 @Slf4j
 public class TenantMoveService {
@@ -44,6 +65,15 @@ public class TenantMoveService {
 
     /** batas menunggu oniv mengganti database; lewat = dibatalkan, tenant tetap di asal */
     public static final Duration SWITCH_TIMEOUT = Duration.ofMinutes(30);
+
+    /** status GET pindah online: tenant ACTIVE, salin / kejar perubahan berjalan */
+    public static final String SYNCING = "SYNCING";
+
+    /** status GET pindah online: siap cutover (oniv mencatat MOVING lalu POST move/cutover) */
+    public static final String READY = "READY";
+
+    /** catatan pindah online FAILED selama ini dibersihkan lagi saat start (sisa trigger) */
+    static final Duration CLEANUP_WINDOW = Duration.ofDays(7);
 
     /** cara menunggu; tes menggantinya */
     public interface Sleeper {
@@ -60,10 +90,19 @@ public class TenantMoveService {
     private final Executor executor;
     private final Sleeper sleeper;
     private final Clock clock;
+    private final ChangeCapture capture;
+    private final MoveLimits limits;
 
     public TenantMoveService(TenantRouting routing, NodeCatalog catalog, TenantPools pools, TenantDatabaseCreator creator,
                              TenantSchema schema, TenantRows mover, MoveStore store, Executor executor,
                              Sleeper sleeper, Clock clock) {
+        this(routing, catalog, pools, creator, schema, mover, store, executor, sleeper, clock, ChangeCapture.NONE, new MoveLimits());
+    }
+
+    /** @param capture penangkap perubahan pindah online; {@link ChangeCapture#NONE} = pindah online 404 NOT_IMPLEMENTED */
+    public TenantMoveService(TenantRouting routing, NodeCatalog catalog, TenantPools pools, TenantDatabaseCreator creator,
+                             TenantSchema schema, TenantRows mover, MoveStore store, Executor executor,
+                             Sleeper sleeper, Clock clock, ChangeCapture capture, MoveLimits limits) {
         this.routing = routing;
         this.catalog = catalog;
         this.pools = pools;
@@ -74,14 +113,25 @@ public class TenantMoveService {
         this.executor = executor;
         this.sleeper = sleeper;
         this.clock = clock;
+        this.capture = Objects.requireNonNull(capture, "capture");
+        this.limits = Objects.requireNonNull(limits, "limits");
     }
 
-    /** saat start: pindah yang terputus saat menyalin ditandai FAILED, yang sudah menyalin dilanjutkan */
+    /**
+     * saat start: pindah biasa yang terputus saat menyalin ditandai FAILED, pindah online (SYNCING / CUTOVER) dan yang
+     * sudah menyalin dilanjutkan; sisa penangkap pindah online yang gagal dilepas
+     */
     public void recover() {
+        for (MoveRecord record : store.failedOnline(clock.millis() - CLEANUP_WINDOW.toMillis())) {
+            executor.execute(() -> release(record));
+        }
         for (MoveRecord record : store.running()) {
             if (record.getStage() == MoveStage.READ_ONLY || record.getStage() == MoveStage.COPYING) {
                 log.warn("pindah DB tenant {} terputus saat {}: dibatalkan", record.getTenantKey(), record.getStage());
                 executor.execute(() -> abandon(record, "terputus saat " + record.getStage() + " (aplikasi restart)"));
+            } else if (record.getStage() == MoveStage.SYNCING || record.getStage() == MoveStage.CUTOVER) {
+                log.info("pindah DB online tenant {} dilanjutkan dari {}", record.getTenantKey(), record.getStage());
+                executor.execute(() -> runOnline(record));
             } else {
                 log.info("pindah DB tenant {} dilanjutkan dari {}", record.getTenantKey(), record.getStage());
                 executor.execute(() -> finish(record));
@@ -90,11 +140,33 @@ public class TenantMoveService {
     }
 
     /**
+     * true = tenant sedang pindah online (SYNCING / CUTOVER): trigger penangkap terpasang di database asal. Aplikasi
+     * menahan migrasi skema / job besar tenant ini selama true.
+     */
+    public boolean isSyncing(String tenantKey) {
+        return store.find(tenantKey)
+                .map(r -> r.isOnline() && (r.getStage() == MoveStage.SYNCING || r.getStage() == MoveStage.CUTOVER))
+                .orElse(false);
+    }
+
+    /**
      * Terima permintaan pindah ke database tujuan.
      *
      * @throws TenantDatabaseException 409 bila pindah lain untuk tenant ini sedang berjalan
      */
     public void move(RoutedTenant tenant, Map<String, Object> database) {
+        move(tenant, database, false);
+    }
+
+    /**
+     * Terima permintaan pindah; {@code online} = tenant tetap ACTIVE selama salin, cutover diminta lewat
+     * {@link #cutover}.
+     *
+     * @throws TenantDatabaseException 409 bila pindah lain untuk tenant ini sedang berjalan; 404 NOT_IMPLEMENTED bila
+     *                                 online tanpa {@link ChangeCapture}
+     */
+    public void move(RoutedTenant tenant, Map<String, Object> database, boolean online) {
+        if (online && !capture.isSupported()) throw new NotSupportedException("online move");
         DatabasePlacement target = DatabasePlacement.fromPayload(database, catalog.getEngine());
         if (target.getName() == null) throw new TenantDatabaseException(400, "database.name tujuan wajib diisi");
         DatabasePlacement source = tenant.getPlacement();
@@ -110,6 +182,14 @@ public class TenantMoveService {
             return;
         }
         catalog.learn(target);
+        if (online) {
+            MoveRecord record = MoveRecord.startOnline(tenant.getTenantKey(), source, target, clock.millis());
+            store.clearTables(tenant.getTenantKey());
+            store.save(record);
+            log.info("pindah DB online tenant {}: {} -> {}", tenant.getTenantKey(), source.poolKey(), target.poolKey());
+            executor.execute(() -> runOnline(record));
+            return;
+        }
         MoveRecord record = MoveRecord.start(tenant.getTenantKey(), source, target, clock.millis());
         store.save(record);
         log.info("pindah DB tenant {}: {} -> {}", tenant.getTenantKey(), source.poolKey(), target.poolKey());
@@ -117,8 +197,34 @@ public class TenantMoveService {
     }
 
     /**
+     * POST move/cutover: oniv sudah mencatat MOVING di registry (tenant maintenance). Hanya untuk pindah online yang
+     * READY; diulang setelah cutover berjalan = diterima tanpa perubahan.
+     *
+     * @throws TenantDatabaseException 404 tanpa pindah DB, 409 bukan online / belum READY / registry belum MOVING / gagal
+     */
+    public void cutover(RoutedTenant tenant) {
+        String key = tenant.getTenantKey();
+        MoveRecord record = store.find(key).orElseThrow(() -> new TenantDatabaseException(404, "tidak ada pindah DB tenant " + key));
+        if (!record.isOnline()) throw new TenantDatabaseException(409, "pindah DB tenant " + key + " bukan pindah online");
+        MoveStage stage = record.getStage();
+        if (stage == MoveStage.FAILED) throw new TenantDatabaseException(409, "pindah DB tenant " + key + " gagal: " + record.getError());
+        if (stage != MoveStage.SYNCING) return;
+        if (!ready(record)) {
+            throw new TenantDatabaseException(409, "pindah DB tenant " + key + " belum READY (salin selesai: " + record.isSynced()
+                    + ", sisa perubahan " + record.getPendingChanges() + ")");
+        }
+        RoutedTenant fresh = routing.evict(key).orElse(tenant);
+        if (!fresh.isMoving()) throw new TenantDatabaseException(409, "registry tenant " + key + " belum MOVING");
+        if (!store.transition(key, MoveStage.SYNCING, MoveStage.CUTOVER, clock.millis())) {
+            MoveStage now = store.find(key).map(MoveRecord::getStage).orElse(MoveStage.FAILED);
+            if (now != MoveStage.CUTOVER) throw new TenantDatabaseException(409, "pindah DB tenant " + key + " sudah " + now);
+        }
+        log.info("cutover pindah DB tenant {} diminta", key);
+    }
+
+    /**
      * Status untuk oniv: setelah salinan selesai dilaporkan DONE dengan database tujuan, supaya oniv mengganti database
-     * di registry. Tanpa catatan pindah = isi registry.
+     * di registry. Pindah online: SYNCING / READY selama salin, MOVING saat cutover. Tanpa catatan pindah = isi registry.
      */
     public Optional<TenantStatusResult> status(String tenantKey) {
         return store.find(tenantKey).map(record -> {
@@ -131,8 +237,21 @@ public class TenantMoveService {
             result.setDatabaseName(shown.getName());
             if (copied) result.setMoveStatus(RegistryMove.DONE);
             else if (stage == MoveStage.FAILED) result.setMoveStatus(RegistryMove.FAILED);
+            else if (stage == MoveStage.SYNCING) result.setMoveStatus(ready(record) ? READY : SYNCING);
             else result.setMoveStatus(RegistryMove.MOVING);
             result.setMoveError(record.getError());
+            if (record.isOnline()) {
+                TenantStatusResult.MoveProgress progress = new TenantStatusResult.MoveProgress();
+                progress.setStage(stage.name());
+                progress.setRowsCopied(record.getRowsCopied());
+                progress.setTablesDone(record.getTablesDone());
+                progress.setTablesTotal(record.getTablesTotal());
+                progress.setSynced(record.isSynced());
+                progress.setPendingChanges(record.getPendingChanges());
+                progress.setRound(record.getRounds());
+                progress.setStartedAt(record.getStartedAt());
+                result.setMoveProgress(progress);
+            }
             return result;
         });
     }
@@ -166,6 +285,252 @@ public class TenantMoveService {
         finish(record);
     }
 
+    // ---------------------------------------------------------------- pindah online
+
+    private boolean ready(MoveRecord record) {
+        return record.isSynced() && record.getPendingChanges() < limits.getReadyPending();
+    }
+
+    /** pindah online: SYNCING (salin keyset, kejar perubahan, tunggu cutover) lalu CUTOVER; dilanjutkan setelah restart */
+    void runOnline(MoveRecord record) {
+        DatabasePlacement target = record.target();
+        String key = record.getTenantKey();
+        pools.pin(target);
+        pools.pin(record.source());
+        try {
+            RoutedTenant tenant = routing.require(key);
+            DataSource from = pools.get(record.source());
+            creator.ensure(target);
+            DataSource to = pools.get(target);
+            if (record.getStage() == MoveStage.SYNCING) {
+                schema.migrate(to, tenant);
+                // ** progres kosong = pindah baru: sisa salinan lama di tujuan dibuang dulu
+                if (store.tables(key).isEmpty()) mover.remove(to, tenant);
+                if (!sync(record, tenant, from, to)) return;
+                record.setStage(MoveStage.CUTOVER);
+                // ** saat cutover dicatat di store oleh instance yang menerima POST cutover
+                record.setCutoverAt(store.find(key).map(MoveRecord::getCutoverAt).filter(at -> at > 0).orElse(clock.millis()));
+            }
+            cutover(record, tenant, from, to);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            abandon(record, "dibatalkan");
+            return;
+        } catch (RuntimeException e) {
+            log.error("pindah DB online tenant {} gagal saat {}", key, record.getStage(), e);
+            abandon(record, shorten(e.getMessage()));
+            return;
+        } finally {
+            pools.unpin(target);
+            pools.unpin(record.source());
+        }
+        finish(record);
+    }
+
+    /**
+     * Salin dan kejar perubahan sampai cutover diminta (tahap di store berganti CUTOVER, bisa dari instance lain).
+     * Tiap {@link MoveLimits#getRecheck()}: penangkap dipastikan terpasang (tabel yang dibuat ulang disalin lagi dari
+     * awal) dan tabel baru di daftar {@link TenantDataMover} ikut dipasang penangkap lalu disalin.
+     *
+     * @return false = pindah dibatalkan / gagal
+     */
+    private boolean sync(MoveRecord record, RoutedTenant tenant, DataSource from, DataSource to) throws InterruptedException {
+        String key = record.getTenantKey();
+        CopyProgress progress = progress(record);
+        long syncedAt = record.isSynced() ? clock.millis() : 0;
+        long readyAt = 0;
+        // ** -1 = belum pernah: penangkap wajib dipasang sebelum salin pertama
+        long checkedAt = -1;
+        long warnedAt = -1;
+        long roundsAtSync = record.getRounds();
+        while (true) {
+            MoveStage stage = store.find(key).map(MoveRecord::getStage).orElse(MoveStage.FAILED);
+            if (stage == MoveStage.CUTOVER) return true;
+            if (stage != MoveStage.SYNCING) {
+                log.warn("pindah DB online tenant {} berhenti: tahap {}", key, stage);
+                return false;
+            }
+            long now = clock.millis();
+            if (checkedAt < 0 || now - checkedAt >= limits.getRecheck().toMillis()) {
+                checkedAt = now;
+                if (ensureCapture(record, tenant, from, to, progress)) {
+                    record.setSynced(false);
+                    readyAt = 0;
+                }
+            }
+            if (!record.isSynced()) {
+                mover.copyOnline(from, to, tenant, progress, capture::captures);
+                capture.copied(from, to, tenant);
+                record.setSynced(true);
+                syncedAt = clock.millis();
+                roundsAtSync = record.getRounds();
+                log.info("pindah DB online tenant {}: salin keyset selesai, {} baris", key, record.getRowsCopied());
+            }
+            long applied = capture.catchUp(from, to, tenant, applier(key, tenant, from, to));
+            long pending = capture.pending(from, to, tenant);
+            record.setPendingChanges(pending);
+            record.setRounds(record.getRounds() + 1);
+            record.setUpdatedAt(clock.millis());
+            store.progress(record);
+            now = clock.millis();
+            if (pending > limits.getPendingWarn() && (warnedAt < 0 || now - warnedAt >= Duration.ofMinutes(10).toMillis())) {
+                warnedAt = now;
+                log.warn("pindah DB online tenant {}: {} perubahan menunggu di log (batas peringatan {})", key, pending,
+                        limits.getPendingWarn());
+            }
+            if (ready(record)) {
+                if (readyAt == 0) {
+                    readyAt = now;
+                    log.info("pindah DB online tenant {} READY: sisa {} perubahan", key, pending);
+                }
+                if (now - readyAt >= limits.getCutoverWait().toMillis()) {
+                    abandon(record, "cutover tidak diminta dalam " + limits.getCutoverWait().toHours() + " jam");
+                    return false;
+                }
+            } else if (readyAt == 0) {
+                boolean late = now - syncedAt >= limits.getCatchUpLimit().toMillis();
+                boolean tooMany = limits.getMaxRounds() > 0 && record.getRounds() - roundsAtSync >= limits.getMaxRounds();
+                if (late || tooMany) {
+                    abandon(record, "perubahan tidak terkejar: sisa " + pending + " perubahan setelah "
+                            + (record.getRounds() - roundsAtSync) + " putaran");
+                    return false;
+                }
+            }
+            if (applied == 0) sleeper.sleep(limits.getSyncPoll());
+        }
+    }
+
+    /**
+     * pasang penangkap untuk semua tabel yang dikejar (dan tabel baru) sebelum disalin; tabel yang penangkapnya baru
+     * dipasang padahal sudah mulai disalin = disalin ulang dari awal (perubahan selama penangkap hilang tidak tercatat)
+     *
+     * @return true = ada yang harus disalin lagi
+     */
+    private boolean ensureCapture(MoveRecord record, RoutedTenant tenant, DataSource from, DataSource to, CopyProgress progress) {
+        Map<String, MoveTableProgress> plan = new LinkedHashMap<>();
+        for (MoveTableProgress each : progress.tables()) plan.put(each.getTableName(), each);
+        List<TenantTable> watched = new ArrayList<>();
+        boolean fresh = false;
+        for (TenantTable table : mover.copyTables(from, tenant)) {
+            MoveTableProgress known = plan.get(table.getName());
+            if (known == null) {
+                fresh = true;
+                if (capture.captures(table)) watched.add(table);
+            } else if (known.getMode() == MoveTableProgress.Mode.KEYSET) {
+                watched.add(table);
+            }
+        }
+        if (fresh && !plan.isEmpty()) log.warn("pindah DB online tenant {}: tabel baru di tengah pindah, ikut disalin", record.getTenantKey());
+        Set<String> installed = capture.start(from, to, tenant, watched);
+        boolean again = fresh;
+        for (String name : installed) {
+            MoveTableProgress known = plan.get(name);
+            if (known == null || (known.getLastPk() == null && known.getRowsCopied() == 0 && !known.isDone())) continue;
+            log.warn("penangkap perubahan tabel {} tenant {} hilang (tabel dibuat ulang?): tabel disalin ulang dari awal", name,
+                    record.getTenantKey());
+            known.setLastPk(null);
+            known.setRowsCopied(0);
+            known.setDone(false);
+            progress.save(known);
+            again = true;
+        }
+        return again;
+    }
+
+    /** CUTOVER: registry MOVING; tunggu semua instance, kejar sampai 0, tabel tanpa penangkap, cocokkan, sequence */
+    private void cutover(MoveRecord record, RoutedTenant tenant, DataSource from, DataSource to) throws InterruptedException {
+        String key = record.getTenantKey();
+        long deadline = (record.getCutoverAt() == 0 ? clock.millis() : record.getCutoverAt()) + limits.getCutoverLimit().toMillis();
+        settle();
+        TenantRows.CutoverGuard guard = new TenantRows.CutoverGuard() {
+            @Override
+            public void checkpoint() {
+                if (clock.millis() > deadline) {
+                    throw new IllegalStateException("cutover melewati batas maintenance " + limits.getCutoverLimit().getSeconds()
+                            + " detik: dibatalkan, tenant tetap di asal");
+                }
+            }
+
+            @Override
+            public boolean allowFull(String table, long rows) {
+                return rows <= limits.getFullCopyMaxRows();
+            }
+        };
+        guard.checkpoint();
+        // ** tabel baru sejak putaran terakhir: tanpa penangkap, jadi disalin utuh di bawah maintenance
+        CopyProgress progress = progress(record);
+        mover.copyOnline(from, to, tenant, progress, table -> false);
+        long left = Math.max(1, deadline - clock.millis());
+        if (!capture.awaitCaughtUp(from, to, tenant, applier(key, tenant, from, to), Duration.ofMillis(left))) {
+            throw new IllegalStateException("perubahan tenant " + key + " belum habis dalam batas cutover");
+        }
+        guard.checkpoint();
+        mover.cutover(from, to, tenant, progress, guard);
+        guard.checkpoint();
+        capture.stop(from, to, tenant);
+        record.setPendingChanges(0);
+        stage(record, MoveStage.SWITCHING, null);
+        log.info("cutover pindah DB tenant {} selesai, menunggu oniv mengganti database", key);
+    }
+
+    /** salin ulang perubahan; hanya tabel keyset (tabel FULL disalin utuh saat cutover, SKIPPED tidak disalin) */
+    private ChangeCapture.Applier applier(String key, RoutedTenant tenant, DataSource from, DataSource to) {
+        Set<String> keyset = new HashSet<>();
+        for (MoveTableProgress table : store.tables(key)) {
+            if (table.getMode() == MoveTableProgress.Mode.KEYSET) keyset.add(table.getTableName());
+        }
+        return changes -> {
+            Map<String, List<List<Object>>> wanted = new LinkedHashMap<>();
+            for (Map.Entry<String, List<List<Object>>> e : changes.entrySet()) {
+                if (keyset.contains(e.getKey())) wanted.put(e.getKey(), e.getValue());
+            }
+            return mover.recopy(from, to, tenant, wanted);
+        };
+    }
+
+    /** progres per tabel di store; angka ringkas di catatan pindah ikut diperbarui untuk GET status */
+    private CopyProgress progress(MoveRecord record) {
+        String key = record.getTenantKey();
+        return new CopyProgress() {
+            @Override
+            public List<MoveTableProgress> tables() {
+                return store.tables(key);
+            }
+
+            @Override
+            public void save(MoveTableProgress progress) {
+                store.saveTable(key, progress);
+                long rows = 0;
+                int done = 0;
+                List<MoveTableProgress> all = store.tables(key);
+                for (MoveTableProgress each : all) {
+                    rows += each.getRowsCopied();
+                    if (each.isDone()) done++;
+                }
+                record.setRowsCopied(rows);
+                record.setTablesDone(done);
+                record.setTablesTotal(all.size());
+                record.setUpdatedAt(clock.millis());
+                store.progress(record);
+            }
+        };
+    }
+
+    /** lepas penangkap pindah online yang sudah gagal (sisa trigger / log setelah restart) */
+    private void release(MoveRecord record) {
+        try {
+            routing.find(record.getTenantKey()).ifPresent(tenant -> {
+                capture.stop(pools.get(record.source()), pools.get(record.target()), tenant);
+                log.info("sisa penangkap pindah DB tenant {} di {} dibersihkan", record.getTenantKey(), record.source().poolKey());
+            });
+        } catch (RuntimeException e) {
+            log.error("sisa penangkap pindah DB tenant {} di {} tidak bisa dibersihkan: {}", record.getTenantKey(),
+                    record.source().poolKey(), e.getMessage());
+        }
+    }
+
+    // ---------------------------------------------------------------- selesai / batal
+
     /** SWITCHING: tunggu registry di tujuan; CLEANING: hapus data asal */
     void finish(MoveRecord record) {
         pools.pin(record.source());
@@ -175,6 +540,7 @@ public class TenantMoveService {
             RoutedTenant tenant = routing.require(record.getTenantKey());
             mover.remove(pools.get(record.source()), tenant);
             stage(record, MoveStage.DONE, null);
+            if (record.isOnline()) store.clearTables(record.getTenantKey());
             log.info("pindah DB tenant {} selesai: {}", record.getTenantKey(), record.target().poolKey());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -216,13 +582,15 @@ public class TenantMoveService {
         }
     }
 
-    /** tenant tetap di asal; salinan di tujuan dihapus */
+    /** tenant tetap di asal; penangkap dilepas (pindah online), salinan di tujuan dihapus */
     private void abandon(MoveRecord record, String error) {
+        if (record.isOnline()) release(record);
         try {
             routing.find(record.getTenantKey()).ifPresent(tenant -> mover.remove(pools.get(record.target()), tenant));
         } catch (RuntimeException e) {
             log.warn("salinan tenant {} di {} tidak bisa dihapus: {}", record.getTenantKey(), record.target().poolKey(), e.getMessage());
         }
+        if (record.isOnline()) store.clearTables(record.getTenantKey());
         stage(record, MoveStage.FAILED, error);
         log.warn("pindah DB tenant {} dibatalkan: {}", record.getTenantKey(), error);
     }

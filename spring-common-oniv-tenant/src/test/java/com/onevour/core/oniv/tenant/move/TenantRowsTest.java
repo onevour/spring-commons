@@ -51,6 +51,13 @@ class TenantRowsTest {
         public List<String> resetBatchTimeouts() {
             return new ArrayList<>();
         }
+
+        // ** H2 tidak punya ON DUPLICATE KEY UPDATE tanpa mode MySQL: MERGE .. KEY setara upsert primary key
+        @Override
+        public String upsert(String quotedTable, List<String> quotedColumns, List<String> quotedKey) {
+            return "MERGE INTO " + quotedTable + " (" + String.join(", ", quotedColumns) + ") KEY (" + String.join(", ", quotedKey)
+                    + ") VALUES (" + String.join(", ", java.util.Collections.nCopies(quotedColumns.size(), "?")) + ")";
+        }
     };
 
     private final DataSource source = database();
@@ -88,7 +95,10 @@ class TenantRowsTest {
                             + "\"parent_id\" BIGINT REFERENCES \"parent\"(\"id\"))",
                     "CREATE TABLE \"log\" (\"id\" BIGINT AUTO_INCREMENT PRIMARY KEY, \"company_id\" BIGINT, \"note\" VARCHAR(20))",
                     "CREATE TABLE \"region\" (\"code\" VARCHAR(10) PRIMARY KEY)",
-                    "CREATE TABLE \"session\" (\"id\" BIGINT PRIMARY KEY, \"company_id\" BIGINT)");
+                    "CREATE TABLE \"session\" (\"id\" BIGINT PRIMARY KEY, \"company_id\" BIGINT)",
+                    // ** pindah online: primary key gabungan dan tabel tanpa primary key (kolom tenant bernama lain)
+                    "CREATE TABLE \"line\" (\"doc\" BIGINT, \"no\" INT, \"tenant\" BIGINT, \"qty\" INT, PRIMARY KEY (\"doc\", \"no\"))",
+                    "CREATE TABLE \"note\" (\"tenant\" BIGINT, \"text\" VARCHAR(20))");
         }
         copyTables.addAll(Arrays.asList(
                 TenantTable.rows("parent", "\"company_id\" = ?", 7L),
@@ -232,6 +242,254 @@ class TenantRowsTest {
                 java.util.Map.of("a", java.util.Set.of("b"), "b", java.util.Set.of("a"))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("melingkar");
+    }
+
+    // ---------------------------------------------------------------- pindah DB online
+
+    /** progres di memori; {@code failAfter} = simpan ke-n melempar (aplikasi mati di tengah salin) */
+    static final class MemoryProgress implements CopyProgress {
+        final java.util.Map<String, MoveTableProgress> tables = new java.util.LinkedHashMap<>();
+        int saves;
+        int failAfter = Integer.MAX_VALUE;
+
+        @Override
+        public List<MoveTableProgress> tables() {
+            List<MoveTableProgress> copy = new ArrayList<>();
+            for (MoveTableProgress each : tables.values()) {
+                MoveTableProgress clone = MoveTableProgress.of(each.getTableName(), each.getOrdinal(), each.getMode());
+                clone.setLastPk(each.getLastPk());
+                clone.setRowsCopied(each.getRowsCopied());
+                clone.setDone(each.isDone());
+                copy.add(clone);
+            }
+            copy.sort(java.util.Comparator.comparingInt(MoveTableProgress::getOrdinal));
+            return copy;
+        }
+
+        @Override
+        public void save(MoveTableProgress progress) {
+            if (++saves > failAfter) throw new IllegalStateException("aplikasi mati");
+            // ** salinan, seperti baris di database: perubahan objek setelah simpan tidak ikut tersimpan
+            MoveTableProgress copy = MoveTableProgress.of(progress.getTableName(), progress.getOrdinal(), progress.getMode());
+            copy.setLastPk(progress.getLastPk());
+            copy.setRowsCopied(progress.getRowsCopied());
+            copy.setDone(progress.isDone());
+            tables.put(progress.getTableName(), copy);
+        }
+    }
+
+    private void onlineTables() {
+        copyTables.add(TenantTable.rows("line", "\"tenant\" = ?", 7L));
+        copyTables.add(TenantTable.rows("note", "\"tenant\" = ?", 7L));
+        removeTables.add(TenantTable.rows("line", "\"tenant\" = ?", 7L));
+        removeTables.add(TenantTable.rows("note", "\"tenant\" = ?", 7L));
+    }
+
+    private static void lines(DataSource db, long tenant, int docs, int perDoc) throws SQLException {
+        try (Connection connection = db.getConnection(); Statement statement = connection.createStatement()) {
+            for (int d = 0; d < docs; d++) {
+                for (int n = 0; n < perDoc; n++) {
+                    statement.addBatch("INSERT INTO \"line\" VALUES (" + (tenant * 1000 + d) + ", " + n + ", " + tenant + ", " + n + ")");
+                }
+            }
+            statement.executeBatch();
+        }
+    }
+
+    @Test
+    void shouldResumeKeysetCopyFromLastPkAfterInterruption() throws SQLException {
+        // Arrange: chunk 100 baris, parent / child 350 baris, line PK gabungan 7 x 50
+        onlineTables();
+        fill(source, 7L, 350);
+        fill(source, 8L, 5);
+        lines(source, 7L, 7, 50);
+        lines(source, 8L, 2, 3);
+        TenantRows online = new TenantRows(H2, mover, 100);
+        MemoryProgress progress = new MemoryProgress();
+        progress.failAfter = 8; // 6 tabel rencana + 2 chunk parent
+
+        // Act: chunk parent ketiga sudah commit di tujuan tetapi last_pk-nya tidak tersimpan (mati di antara keduanya)
+        assertThatThrownBy(() -> online.copyOnline(source, target, tenant, progress)).hasMessageContaining("aplikasi mati");
+        long parentsBefore = count(target, "\"parent\"");
+        progress.failAfter = Integer.MAX_VALUE;
+        long resumed = online.copyOnline(source, target, tenant, progress);
+
+        // Assert: lanjut dari last_pk tersimpan (chunk ketiga ditulis ulang lewat upsert), hasil sama dengan asal
+        assertThat(parentsBefore).isEqualTo(300);
+        assertThat(resumed).isEqualTo(150 + 350 + 350);
+        assertThat(count(target, "\"parent\" WHERE \"company_id\" = 7")).isEqualTo(350);
+        assertThat(count(target, "\"child\" WHERE \"company_id\" = 7")).isEqualTo(350);
+        assertThat(count(target, "\"line\" WHERE \"tenant\" = 7")).isEqualTo(350);
+        assertThat(count(target, "\"parent\" WHERE \"company_id\" = 8")).isZero();
+        assertThat(progress.tables.get("parent").getRowsCopied()).isEqualTo(350);
+        assertThat(progress.tables.get("line").isDone()).isTrue();
+        // tabel tanpa primary key dan tabel id baru menunggu cutover; removeOnly tidak masuk rencana
+        assertThat(progress.tables.get("note").getMode()).isEqualTo(MoveTableProgress.Mode.FULL);
+        assertThat(progress.tables.get("log").getMode()).isEqualTo(MoveTableProgress.Mode.FULL);
+        assertThat(progress.tables).doesNotContainKey("session");
+        assertThat(count(target, "\"note\"")).isZero();
+    }
+
+    @Test
+    void shouldUpsertWhenRowsAreCopiedAgain() throws SQLException {
+        // Arrange
+        fill(source, 7L, 30);
+        TenantRows online = new TenantRows(H2, mover, 10);
+        MemoryProgress progress = new MemoryProgress();
+        online.copyOnline(source, target, tenant, progress);
+        execute(source, "UPDATE \"parent\" SET \"name\" = 'baru' WHERE \"id\" = 700005");
+        MoveTableProgress parent = progress.tables.get("parent");
+        parent.setLastPk(null);
+        parent.setDone(false);
+        parent.setRowsCopied(0);
+
+        // Act: tabel parent disalin ulang dari awal ke tujuan yang sudah berisi
+        online.copyOnline(source, target, tenant, progress);
+
+        // Assert: tidak gagal, tidak ganda, nilai terbaru
+        assertThat(count(target, "\"parent\" WHERE \"company_id\" = 7")).isEqualTo(30);
+        assertThat(count(target, "\"parent\" WHERE \"name\" = 'baru'")).isEqualTo(1);
+    }
+
+    @Test
+    void shouldRecopyChangedRowsAndRemoveRowsGoneFromSource() throws SQLException {
+        // Arrange
+        onlineTables();
+        fill(source, 7L, 20);
+        lines(source, 7L, 2, 3);
+        TenantRows online = new TenantRows(H2, mover, 7);
+        online.copyOnline(source, target, tenant, new MemoryProgress());
+        // perubahan setelah salin: ubah, hapus (anak dan induk), sisip, pindah tenant
+        execute(source, "UPDATE \"parent\" SET \"name\" = 'ubah' WHERE \"id\" = 700001",
+                "DELETE FROM \"child\" WHERE \"id\" = 2", "DELETE FROM \"parent\" WHERE \"id\" = 700002",
+                "INSERT INTO \"parent\" VALUES (700100, 7, 'sisip')", "UPDATE \"parent\" SET \"company_id\" = 8 WHERE \"id\" = 700003",
+                "DELETE FROM \"child\" WHERE \"id\" = 3",
+                "DELETE FROM \"line\" WHERE \"doc\" = 7000 AND \"no\" = 1", "UPDATE \"line\" SET \"qty\" = 99 WHERE \"doc\" = 7001 AND \"no\" = 2");
+        java.util.Map<String, List<List<Object>>> changes = new java.util.LinkedHashMap<>();
+        // urut sengaja anak sesudah induk di map: library tetap menghapus anak dulu
+        changes.put("parent", Arrays.asList(Arrays.asList(700001L), Arrays.asList("700002"), Arrays.asList(700100L), Arrays.asList(700003L),
+                Arrays.asList(700001L)));
+        changes.put("child", Arrays.asList(Arrays.asList(2L), Arrays.asList(3L)));
+        changes.put("line", Arrays.asList(Arrays.asList(7000L, 1), Arrays.asList("7001", "2")));
+
+        // Act
+        long touched = online.recopy(source, target, tenant, changes);
+
+        // Assert
+        assertThat(touched).isEqualTo(8);
+        assertThat(count(target, "\"parent\" WHERE \"name\" = 'ubah'")).isEqualTo(1);
+        assertThat(count(target, "\"parent\" WHERE \"id\" IN (700002, 700003)")).isZero();
+        assertThat(count(target, "\"parent\" WHERE \"id\" = 700100")).isEqualTo(1);
+        assertThat(count(target, "\"child\" WHERE \"id\" IN (2, 3)")).isZero();
+        assertThat(count(target, "\"line\" WHERE \"doc\" = 7000")).isEqualTo(2);
+        assertThat(count(target, "\"line\" WHERE \"qty\" = 99")).isEqualTo(1);
+        assertThat(count(target, "\"parent\" WHERE \"company_id\" = 7")).isEqualTo(count(source, "\"parent\" WHERE \"company_id\" = 7"));
+    }
+
+    @Test
+    void shouldCopyTablesWithoutKeyAtCutoverAndVerifyCounts() throws SQLException {
+        // Arrange
+        onlineTables();
+        fill(source, 7L, 15);
+        execute(source, "INSERT INTO \"note\" VALUES (7, 'a'), (7, 'b'), (8, 'lain')",
+                "INSERT INTO \"log\" (\"id\", \"company_id\", \"note\") VALUES (1, 7, 'a')", "INSERT INTO \"region\" VALUES ('JKT')");
+        TenantRows online = new TenantRows(H2, mover, 4);
+        MemoryProgress progress = new MemoryProgress();
+        online.copyOnline(source, target, tenant, progress);
+        // sisa cutover yang terputus sebelumnya
+        execute(target, "INSERT INTO \"note\" VALUES (7, 'sisa')");
+
+        // Act: cutover dua kali (diulang setelah restart)
+        long full = online.cutover(source, target, tenant, progress);
+        progress.tables.get("note").setDone(false);
+        online.cutover(source, target, tenant, progress);
+
+        // Assert: sisa salinan lama dibuang, baris FULL tidak ganda
+        assertThat(full).isEqualTo(2 + 1);
+        assertThat(count(target, "\"note\" WHERE \"tenant\" = 7")).isEqualTo(2);
+        assertThat(count(target, "\"log\" WHERE \"company_id\" = 7")).isEqualTo(1);
+        assertThat(count(target, "\"region\"")).isEqualTo(1);
+    }
+
+    @Test
+    void shouldFailCutoverWhenRowCountsDifferAndWhenFullTableIsTooBig() throws SQLException {
+        // Arrange
+        onlineTables();
+        fill(source, 7L, 5);
+        execute(source, "INSERT INTO \"note\" VALUES (7, 'a'), (7, 'b')");
+        TenantRows online = new TenantRows(H2, mover, 4);
+        MemoryProgress progress = new MemoryProgress();
+        online.copyOnline(source, target, tenant, progress);
+        TenantRows.CutoverGuard small = new TenantRows.CutoverGuard() {
+            @Override
+            public boolean allowFull(String table, long rows) {
+                return rows < 2;
+            }
+        };
+
+        // Act + Assert
+        assertThatThrownBy(() -> online.cutover(source, target, tenant, progress, small)).hasMessageContaining("terlalu besar");
+        execute(source, "INSERT INTO \"parent\" VALUES (700099, 7, 'tanpa capture')");
+        assertThatThrownBy(() -> online.cutover(source, target, tenant, progress)).hasMessageContaining("jumlah baris tabel parent");
+    }
+
+    @Test
+    void shouldPlanNewTableAddedMidMoveAndRefuseTargetWithTenantRows() throws SQLException {
+        // Arrange
+        fill(source, 7L, 3);
+        TenantRows online = new TenantRows(H2, mover, 10);
+        MemoryProgress progress = new MemoryProgress();
+        online.copyOnline(source, target, tenant, progress);
+        lines(source, 7L, 1, 4);
+        copyTables.add(TenantTable.rows("line", "\"tenant\" = ?", 7L));
+
+        // Act
+        List<TenantTable> fresh = online.unplanned(source, tenant, progress);
+        online.copyOnline(source, target, tenant, progress, table -> !table.getName().equals("note"));
+
+        // Assert
+        assertThat(fresh).extracting(TenantTable::getName).containsExactly("line");
+        assertThat(progress.tables.get("line").getOrdinal()).isEqualTo(progress.tables.size() - 1);
+        assertThat(count(target, "\"line\"")).isEqualTo(4);
+        MemoryProgress other = new MemoryProgress();
+        assertThatThrownBy(() -> online.copyOnline(source, target, tenant, other)).hasMessageContaining("sudah berisi");
+    }
+
+    @Test
+    void shouldSkipChildWhoseParentArrivedAfterParentPassAndCatchUpLater() throws SQLException {
+        // Arrange: tabel parent selesai, lalu aplikasi menulis induk + anak baru sebelum tabel child disalin
+        fill(source, 7L, 5);
+        TenantRows online = new TenantRows(H2, mover, 100);
+        MemoryProgress progress = new MemoryProgress();
+        progress.failAfter = 5 + 1; // 5 tabel rencana + chunk parent
+        assertThatThrownBy(() -> online.copyOnline(source, target, tenant, progress)).hasMessageContaining("aplikasi mati");
+        execute(source, "INSERT INTO \"parent\" VALUES (799999, 7, 'baru')", "INSERT INTO \"child\" VALUES (9999, 7, 799999)");
+        progress.failAfter = Integer.MAX_VALUE;
+
+        // Act: child dengan induk yang belum ada di tujuan dilewati, bukan menggagalkan salin
+        online.copyOnline(source, target, tenant, progress);
+        long before = count(target, "\"child\" WHERE \"company_id\" = 7");
+        java.util.Map<String, List<List<Object>>> changes = new java.util.LinkedHashMap<>();
+        changes.put("parent", java.util.Collections.singletonList(Arrays.asList(799999L)));
+        changes.put("child", java.util.Collections.singletonList(Arrays.asList(9999L)));
+        online.recopy(source, target, tenant, changes);
+
+        // Assert
+        assertThat(before).isEqualTo(5);
+        assertThat(count(target, "\"child\" WHERE \"company_id\" = 7")).isEqualTo(6);
+        assertThat(count(target, "\"parent\" WHERE \"id\" = 799999")).isEqualTo(1);
+    }
+
+    @Test
+    void shouldWriteRowValueKeysetOnPostgresAndExpandedKeysetOnMariaDb() {
+        List<String> key = Arrays.asList("\"a\"", "\"b\"");
+        assertThat(new com.onevour.core.oniv.tenant.dialect.PostgresDialect().keysetAfter(key)).isEqualTo("(\"a\", \"b\") > (?, ?)");
+        assertThat(new MariaDbDialect().keysetAfter(key)).isEqualTo("((\"a\" > ?) OR (\"a\" = ? AND \"b\" > ?))");
+        assertThat(new MariaDbDialect().keysetParams(Arrays.asList(1, 2))).containsExactly(1, 1, 2);
+        assertThat(new com.onevour.core.oniv.tenant.dialect.PostgresDialect().upsert("\"t\"", Arrays.asList("\"a\"", "\"v\""),
+                Arrays.asList("\"a\""))).isEqualTo("INSERT INTO \"t\" (\"a\", \"v\") VALUES (?, ?) ON CONFLICT (\"a\") DO UPDATE SET \"v\" = EXCLUDED.\"v\"");
+        assertThat(new MariaDbDialect().upsert("`t`", Arrays.asList("`a`"), Arrays.asList("`a`")))
+                .isEqualTo("INSERT INTO `t` (`a`) VALUES (?) ON DUPLICATE KEY UPDATE `a` = `a`");
     }
 
     private static void fill(DataSource db, long company, int count) throws SQLException {

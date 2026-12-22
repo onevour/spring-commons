@@ -28,15 +28,27 @@ public final class TenantCursor {
         void row(ResultSet row) throws Exception;
     }
 
+    /** mengikat parameter statement sendiri (mis. nilai primary key teks lewat dialect) */
+    public interface Binder {
+        void bind(PreparedStatement statement) throws SQLException;
+    }
+
     private TenantCursor() {
     }
 
     /** @return jumlah baris yang dibaca */
     public static long forEach(Connection connection, String sql, List<Object> params, RowHandler handler) throws SQLException {
+        List<Object> values = params == null ? Collections.emptyList() : params;
+        return forEach(connection, sql, statement -> TenantRows.bindAll(connection, statement, values, 0), handler);
+    }
+
+    /** seperti {@link #forEach(Connection, String, List, RowHandler)}, parameter diikat {@code binder} */
+    public static long forEach(Connection connection, String sql, Binder binder, RowHandler handler) throws SQLException {
         boolean auto = connection.getAutoCommit();
         if (auto) connection.setAutoCommit(false);
         long rows = 0;
-        try (PreparedStatement statement = TenantRows.bind(connection, sql, params == null ? Collections.emptyList() : params)) {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            binder.bind(statement);
             statement.setFetchSize(FETCH);
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {

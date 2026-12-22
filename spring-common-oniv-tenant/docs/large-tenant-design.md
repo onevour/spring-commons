@@ -116,60 +116,112 @@ Ambang (usulan): **peringatan 10 GB**, **wajib DEDICATED 20 GB** atau tabel terb
 Alasan: di DEDICATED purge = DROP (detik, disk kembali), pindah node = salin database utuh (§4.3), dan beban tenant
 besar tidak mengganggu tenant lain.
 
-## 4. MOVE_DB untuk tenant besar
+## 4. MOVE_DB untuk tenant besar (pindah online, 2.6.0)
 
-### 4.1 Salin bertahap yang bisa dilanjutkan (semua engine)
+Keputusan owner (2026-12-22): **trigger log perubahan untuk PostgreSQL dan MariaDB**, satu cara untuk ERP, HR,
+Salesman, CSA, DRC. Tanpa logical replication (tanpa `wal_level = logical`, restart node, slot, publication,
+`REPLICA IDENTITY`), tanpa Debezium. Pindah biasa (registry `MOVING` dulu, salin satu snapshot) tetap ada dan tidak
+berubah bila body tanpa `online`.
 
-Mengganti salin satu snapshot:
+### 4.1 Protokol (oniv-account <-> library)
 
-1. **Salin awal, tenant tetap ACTIVE**: per tabel, keyset per PK (`WHERE pk > :last ORDER BY pk LIMIT 10000`), satu
-   transaksi pendek per chunk di asal dan tujuan; `last_pk` per tabel disimpan di `oniv_tenant_move_table` sehingga
-   gagal / restart = lanjut, bukan mulai dari nol. Tabel tanpa PK: wajib diberi PK di aplikasi (dicek test library).
-2. **Kejar perubahan** (§4.2 / §4.3).
-3. **Cutover**: tenant `READ_ONLY` (registry `MOVING`, perilaku sekarang) 1–5 menit: kejar sisa perubahan, cocokkan
-   jumlah baris per tabel, ganti placement di registry, buka lagi.
-4. **Bersihkan asal**: penghapus batch §2.2.
+| Langkah | oniv-account | Library |
+| --- | --- | --- |
+| 1 | `POST /tenants/{id}/move` body `{"database": {...}, "online": true}`; registry **belum** `MOVING` | 202; tahap `SYNCING`, tenant tetap ACTIVE (baca + tulis). Tanpa penangkap perubahan = 404 `NOT_IMPLEMENTED` (oniv memakai pindah biasa) |
+| 2 | poll `GET /tenants/{id}` | `move_status` `SYNCING`, lalu `READY` bila salin selesai dan sisa perubahan < `ready-pending`; `move_progress`: `stage`, `rows_copied`, `tables_done` / `tables_total`, `synced`, `pending_changes`, `round`, `started_at` |
+| 3 | setelah `READY`: registry `MOVING` (maintenance), lalu `POST /tenants/{id}/move/cutover` (auth sama) | 202; tahap `CUTOVER`; `move_status` `MOVING`. 409 bila belum READY, registry belum MOVING, bukan pindah online, atau sudah FAILED. Diulang setelah cutover berjalan = 202 tanpa perubahan |
+| 4 | poll sampai `DONE` / `FAILED` | `DONE` dengan database tujuan (tahap `SWITCHING`) = oniv mengganti placement di registry; lalu `CLEANING` (hapus baris asal per batch §2.2) dan `DONE` |
+| gagal | `FAILED` = oniv menutup move registry sebagai FAILED; tenant tetap di asal | penangkap dilepas, salinan tujuan dihapus |
 
-### 4.2 PostgreSQL
+### 4.2 Salin keyset yang bisa dilanjutkan (`TenantRows.copyOnline`)
 
-Rekomendasi: **logical replication PG16 dengan row filter** untuk asal SHARED, sesuai uraian thread ERP:
+- Per tabel, urut induk dulu: `WHERE <syarat tenant> AND pk > :last ORDER BY pk LIMIT 10000`; satu transaksi pendek
+  per chunk di asal dan tujuan; tulis upsert (`ON CONFLICT (pk) DO UPDATE` / `ON DUPLICATE KEY UPDATE`, di dialect),
+  jadi chunk yang ditulis ulang tidak ganda. Setelah commit tujuan, `last_pk` (JSON array teks) disimpan di
+  `oniv_tenant_move_table` (database utama: `tenant_key, table_name, ordinal_no, copy_mode, last_pk, rows_copied, done`).
+- PK gabungan: PostgreSQL row value `(a, b) > (?, ?)`; MariaDB `a > ? OR (a = ? AND b > ?)` (range scan PK dijamin,
+  row value tidak).
+- Restart = lanjut dari `last_pk`; tabel `done` dilewati. Mati di antara commit tujuan dan simpan `last_pk` = satu chunk
+  ditulis ulang (upsert).
+- Cursor sungguhan (`TenantCursor`), tidak ada tabel yang dimuat ke memori (§6).
+- Tabel tanpa PK, tabel `newIds`, dan tabel yang syarat tenantnya bukan kolom langsung: mode `FULL`, disalin utuh saat
+  cutover; WARN dengan jumlah baris. Lebih dari `full-copy-max-rows` saat cutover = dibatalkan.
+- `onlyIfTargetEmpty` tetap: tujuan sudah berisi = `SKIPPED`. Tujuan berisi baris tenant untuk tabel lain = gagal
+  sebelum menulis. Hook `prepare` / `beforeCopy` dan `beforeMove` / `afterMove` / trigger PG dimatikan per chunk tetap
+  berlaku.
 
-- `CREATE PUBLICATION move_<tenant> FOR TABLE t1 WHERE (company_id = '<key>'), ...` lalu `CREATE SUBSCRIPTION` di
-  tujuan dengan `copy_data = true` (salin awal + kejar perubahan sekaligus, insert / update / delete).
-- Cutover: `READ_ONLY`, tunggu lag 0, cocokkan jumlah baris, ganti registry, `DROP SUBSCRIPTION` / publication.
-- Batasan yang harus ditangani:
-  - publication yang menerbitkan `UPDATE` / `DELETE` dengan row filter hanya boleh memakai kolom replica identity:
-    tabel yang PK-nya tidak memuat `company_id` perlu `REPLICA IDENTITY FULL` selama pindah (WAL lebih besar);
-  - row filter tidak boleh subquery: tabel yang tenantnya ditentukan lewat join (contoh ERP `onb_import_row`) tidak
-    bisa difilter. Tabel ini disalin lewat jalur §4.1 + salin ulang penuh saat cutover (harus kecil), atau diberi
-    kolom tenant;
-  - sequence tidak ikut direplikasi: `advanceSequences` di tujuan saat cutover (sudah ada);
-  - trigger aplikasi di tujuan: subscription berjalan sebagai `replica`, trigger biasa tidak menyala (sesuai kebutuhan).
-- Prasyarat prod: `wal_level = logical` (sekali restart node), role replikasi di Vault (`db-replicator[-<node>]`),
-  `max_replication_slots` / `max_wal_senders` cukup, slot dibuang setelah pindah (slot tertinggal = WAL menumpuk; library
-  wajib memantau dan menghapusnya saat gagal).
-- Asal DEDICATED: publication `FOR ALL TABLES` (tanpa filter), sama sekali tidak perlu daftar tabel aplikasi.
-- Cadangan tanpa replikasi: §4.1 + delta `modified_date` (kolom audit standar `BaseEntity`) + log hapus (§4.3).
+### 4.3 Penangkap perubahan: trigger (`TriggerChangeCapture`)
 
-### 4.3 MariaDB (Salesman, CSA, DRC)
+- Tabel log `oniv_tenant_move_change` di **database asal** (`id` bigserial / auto_increment, `tenant_key`,
+  `table_name`, `pk` JSON, `op`, `created`).
+- Trigger AFTER INSERT / UPDATE / DELETE per baris di setiap tabel tenant yang dikejar, dipasang **sebelum** salin
+  keyset. Baris tenant lain tidak menulis apa pun: PostgreSQL lewat `WHEN (NEW.kolom IN (..) OR OLD.kolom IN (..))`
+  (fungsi tidak dipanggil), MariaDB lewat `IF .. THEN INSERT .. VALUES` (bukan `INSERT .. SELECT`, yang memegang kunci
+  AUTO-INC tabel log untuk setiap baris semua tenant). UPDATE dicek NEW dan OLD (baris pindah tenant / ganti PK).
+- Dipasang dengan batas tunggu kunci 5 detik (PG `SET LOCAL lock_timeout`, MariaDB `lock_wait_timeout`), 3 percobaan,
+  lalu gagal bersih.
+- Kejar: log dibaca per 5.000 urut id, dedup (tabel, pk), baris dibaca ulang dari asal per 500 PK lalu upsert ke
+  tujuan, atau dihapus dari tujuan bila tidak ada lagi di asal (`TenantRows.recopy`: upsert induk dulu, hapus anak
+  dulu); id yang diproses dihapus satu per satu (READ COMMITTED, tanpa gap lock).
+- `stop`: trigger tenant dan lognya dibuang; tabel log dan fungsi ikut dibuang bila tidak ada pindah lain di database
+  itu. Aman diulang.
+- MariaDB dengan binlog aktif: `CREATE TRIGGER` butuh `SUPER` atau `log_bin_trust_function_creators = 1` untuk user
+  runtime (cek per node sebelum prod).
 
-MariaDB tidak punya replikasi logis dengan filter baris. Pilihan:
+### 4.4 Pengaman
 
-| Opsi | Penilaian |
-| --- | --- |
-| CDC binlog (Debezium) | paling lengkap, tetapi butuh Kafka / Debezium server, binlog `ROW` + hak replikasi, dan operasional baru untuk tiga aplikasi kecil: terlalu berat |
-| Delta `modified_date` + trigger log hapus | generik di library, tetapi butuh trigger di setiap tabel tenant (dibuat library saat pindah) dan semua tabel punya `modified_date` yang selalu diisi; hard delete lewat SQL mentah tetap tertangkap trigger |
-| **Tenant besar wajib DEDICATED**, pindah database utuh | **direkomendasikan**: tenant besar tidak pernah perlu diekstrak dari database bersama |
+| # | Pengaman | Nilai baku (`onevour.tenant.move.*`) |
+| --- | --- | --- |
+| 1 | lanjut dari `last_pk` setelah restart / gagal | - |
+| 2 | batas kejar sampai READY sejak salin selesai (waktu atau putaran); lewat dan sisa >= ambang = FAILED "perubahan tidak terkejar", trigger dilepas, salinan dihapus | `catch-up-limit` 2 jam, `max-rounds` 0 (tanpa batas), `ready-pending` 1.000 |
+| 3 | batas maintenance cutover dihitung dari POST cutover; lewat = FAILED, tenant tetap di asal | `cutover-limit` 10 menit |
+| 4 | startup: SYNCING dilanjutkan (trigger yang hilang dipasang lagi, tabelnya disalin ulang dari awal), CUTOVER diulang; pindah online FAILED 7 hari terakhir: sisa trigger / log dibersihkan lagi | - |
+| 5 | tabel baru di daftar `TenantDataMover` di tengah pindah: dicek tiap `recheck`, dipasang trigger lalu disalin keyset; saat cutover tabel tanpa penangkap disalin utuh (terlalu besar = batal) | `recheck` 1 menit |
+| 6 | `TenantMoveService.isSyncing(tenantKey)`: aplikasi **tidak boleh deploy migrasi skema** selama tenant pindah online; tabel yang dibuat ulang tertangkap cek trigger (#4/#5) | - |
+| 7 | WARN bila log perubahan > batas (tiap 10 menit); `pending_changes` di status | `pending-warn` 100.000 |
+| 8 | status: tahap, tabel selesai / total, baris disalin, sisa perubahan, putaran, waktu mulai | - |
+| - | tunggu POST cutover setelah READY | `cutover-wait` 24 jam |
 
-Rekomendasi MariaDB:
+### 4.5 Cutover (`CUTOVER`)
 
-- Tenant di atas ambang §3 dipindah ke DEDICATED **selagi masih kecil** (salin §4.1 + cutover `READ_ONLY` singkat cukup
-  cepat untuk ukuran di bawah ambang).
-- Pindah tenant DEDICATED antar node: salin bertahap §4.1 (keyset, bisa dilanjutkan) untuk salin awal, lalu delta
-  `modified_date` + log hapus (trigger `AFTER DELETE` ke `oniv_tenant_move_deleted` yang dipasang library hanya selama
-  pindah) saat cutover. `mariadb-dump --single-transaction` / `mariabackup` hanya cadangan manual staff (butuh akses
-  host, tidak cocok sebagai jalur library).
-- Debezium tidak dipakai.
+1. tunggu `SETTLE` (semua instance melihat maintenance);
+2. tabel baru sejak putaran terakhir disalin (FULL);
+3. kuras log sampai 0 (dalam sisa batas cutover);
+4. tabel FULL: baris tenant di tujuan dihapus lalu disalin utuh (aman diulang);
+5. jumlah baris setiap tabel keyset asal vs tujuan dicocokkan; sequence tujuan dinaikkan;
+6. trigger dan log dilepas; `SWITCHING`, lalu alur finish / `CLEANING` yang sudah ada.
+
+### 4.6 Hasil uji (2.6.0, docker lokal, heap 256 MB)
+
+`LargeTenantIT`: tenant A 5 juta baris (4,9 juta keyset + 100.000 tanpa primary key), tenant B dan C terus membaca dan
+menulis selama pindah online.
+
+| Engine | Salin keyset | Total sampai cutover | p95 B sebelum / selama | p95 C sebelum / selama |
+| --- | --- | --- | --- | --- |
+| PostgreSQL 16 | 129 dtk | 132 dtk | 1 / 2 ms | 1 / 2 ms |
+| MariaDB | 89 dtk | 91 dtk | 4 / 4 ms | 3 / 4 ms |
+
+`OnlineMoveIT` (PostgreSQL + MariaDB, 12 skenario): penulis A dan B bersamaan lalu tujuan = asal; mati di tengah
+salin lalu lanjut tanpa salin ganda; penulis yang tidak pernah berhenti = FAILED dan trigger lepas; batas cutover;
+tabel baru di tengah pindah; koneksi tujuan putus (pool ditutup, bukan toxiproxy).
+
+### 4.6 Batasan yang diketahui
+
+- Satu executor pindah per instance: pindah online yang menunggu cutover (sampai 24 jam) menahan pindah lain di instance
+  itu.
+- `recover()` berjalan di setiap instance yang start; dua instance bisa melanjutkan pindah yang sama (perilaku 2.5.0,
+  sekarang juga untuk SYNCING). Perlu klaim pemilik seperti `PurgeStore`.
+- Sisa trigger tanpa catatan pindah sama sekali (database utama dipulihkan, catatan hilang) tidak ditemukan otomatis;
+  nama trigger berawalan `oniv_mv_`.
+- MariaDB: `CREATE` / `DROP TRIGGER` butuh metadata lock eksklusif sesaat per tabel. Transaksi aplikasi yang sedang
+  memegang beberapa tabel tenant bisa menjadi korban deadlock metadata lock (`SQLTransactionRollbackException`, MariaDB
+  selalu mengorbankan DML, bukan DDL). Hanya terjadi di dua saat: pasang (awal pindah) dan lepas (cutover / gagal);
+  di IT penulis banjir 200 baris per transaksi: 3 dari 25 transaksi. Transaksi aplikasi harus bisa diulang (retry
+  deadlock), seperti untuk deadlock InnoDB biasa. PostgreSQL tidak terkena (antrean kunci, `lock_timeout` 5 detik).
+- Tabel induk yang ditulis setelah tabelnya lewat salin keyset: baris anak yang induknya belum ada di tujuan dilewati
+  (WARN, savepoint per baris di chunk itu) lalu disusulkan lewat log perubahan.
+- Syarat tenant yang dipakai trigger: kolom pertama syarat (`kolom = ?`, `kolom IN (?)`, `kolom = ANY(?)`), tanpa `OR`.
+  Sisa syarat `AND ..` diabaikan trigger (mencatat lebih banyak), recopy memakai syarat lengkap.
 
 ## 5. Arsip sebelum hapus (prod, prasyarat keras)
 

@@ -129,7 +129,19 @@ public class ProvisioningController {
     public ResponseEntity<Void> move(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
                                      @PathVariable("id") String id, @RequestBody ProvisionMoveRequest request) {
         guard.check(key);
-        moves.move(service.require(id), request.getDatabase());
+        moves.move(service.require(id), request.getDatabase(), request.isOnlineMove());
+        return ResponseEntity.accepted().build();
+    }
+
+    /**
+     * pindah online: oniv sudah mencatat MOVING di registry setelah GET status READY; dijawab 202 segera, hasil
+     * (DONE / FAILED) dibaca lewat GET /tenants/{id}
+     */
+    @PostMapping("/tenants/{id}/move/cutover")
+    public ResponseEntity<Void> cutover(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                        @PathVariable("id") String id) {
+        guard.check(key);
+        moves.cutover(service.require(id));
         return ResponseEntity.accepted().build();
     }
 

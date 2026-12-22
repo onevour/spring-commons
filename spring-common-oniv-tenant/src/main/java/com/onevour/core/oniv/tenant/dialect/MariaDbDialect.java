@@ -75,6 +75,49 @@ public class MariaDbDialect implements DatabaseDialect {
         return "DELETE FROM " + quotedTable + filter + " LIMIT ?";
     }
 
+    /**
+     * ON DUPLICATE KEY UPDATE juga menyala untuk unique key lain (bukan hanya primary key): baris tenant yang bentrok
+     * unique key dengan baris lain di tujuan ditimpa, bukan gagal. Tabel yang semua kolomnya primary key: update kosong.
+     */
+    @Override
+    public String upsert(String quotedTable, List<String> quotedColumns, List<String> quotedKey) {
+        StringBuilder set = new StringBuilder();
+        for (String column : quotedColumns) {
+            if (quotedKey.contains(column)) continue;
+            if (set.length() > 0) set.append(", ");
+            set.append(column).append(" = VALUES(").append(column).append(')');
+        }
+        if (set.length() == 0) set.append(quotedKey.get(0)).append(" = ").append(quotedKey.get(0));
+        return "INSERT INTO " + quotedTable + " (" + String.join(", ", quotedColumns) + ") VALUES ("
+                + String.join(", ", Collections.nCopies(quotedColumns.size(), "?")) + ") ON DUPLICATE KEY UPDATE " + set;
+    }
+
+    /**
+     * Primary key gabungan ditulis {@code a > ? OR (a = ? AND b > ?)}, bukan row value {@code (a, b) > (?, ?)}: optimizer
+     * MariaDB tidak menjamin range scan indeks untuk perbandingan row value, sedangkan bentuk OR ini dipecah menjadi
+     * range biasa di indeks primary key.
+     */
+    @Override
+    public String keysetAfter(List<String> quotedKey) {
+        if (quotedKey.size() == 1) return quotedKey.get(0) + " > ?";
+        StringBuilder sql = new StringBuilder("(");
+        for (int i = 0; i < quotedKey.size(); i++) {
+            if (i > 0) sql.append(" OR ");
+            sql.append('(');
+            for (int j = 0; j < i; j++) sql.append(quotedKey.get(j)).append(" = ? AND ");
+            sql.append(quotedKey.get(i)).append(" > ?)");
+        }
+        return sql.append(')').toString();
+    }
+
+    @Override
+    public List<Object> keysetParams(List<Object> last) {
+        if (last.size() == 1) return last;
+        List<Object> params = new java.util.ArrayList<>();
+        for (int i = 0; i < last.size(); i++) params.addAll(last.subList(0, i + 1));
+        return params;
+    }
+
     // ** MariaDB tidak punya setelan per transaksi: setelan sesi, dikembalikan resetBatchTimeouts
     @Override
     public List<String> batchTimeouts(java.time.Duration statement, java.time.Duration lock) {

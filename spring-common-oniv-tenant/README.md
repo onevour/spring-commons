@@ -275,7 +275,8 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | PUT | `/tenants/{id}/codes` | 200 `{site_id}` |
 | POST | `/tenants/{id}/suspend` | 204; body `{reason, mode}`, `mode` = `SUSPENDED` (default) atau `READ_ONLY` |
 | POST | `/tenants/{id}/resume` | 204 |
-| POST | `/tenants/{id}/move` | 202; pindah berjalan di latar |
+| POST | `/tenants/{id}/move` | 202; pindah berjalan di latar. Body `{database, online}`; `online: true` = pindah online (2.6.0) |
+| POST | `/tenants/{id}/move/cutover` | (2.6.0) 202; pindah online yang `READY`, setelah oniv mencatat `MOVING` |
 | POST | `/tenants/{id}/placement/evict` | 204; baca ulang tenant dari registry |
 | POST | `/tenants/{tenantKey}/purge` | (2.4.0) 200 `{tenant_key, status, mode, tables, rows, duration_ms}`; body `{oniv_tenant_id, reason}`. Lihat [Purge](#purge-240) |
 | POST | `/tenants/{id}/sites` | 200 `{site_id, login_url}` |
@@ -311,6 +312,16 @@ tabel `oniv_tenant_move` di database utama (dibuat otomatis).
 | `SWITCHING` | `GET /tenants/{id}` menjawab DONE dengan database tujuan; tunggu oniv mengganti database di registry |
 | `CLEANING` | registry sudah di tujuan; tunggu instance lain, lalu baris tenant dihapus dari database asal (`TenantRows.remove`) |
 | `DONE` / `FAILED` | selesai, atau gagal |
+
+### Pindah online (2.6.0)
+
+Body `{"database": {...}, "online": true}`: tenant **tidak** maintenance selama salin. Library memasang trigger log
+perubahan di database asal (`oniv_tenant_move_change`, PostgreSQL dan MariaDB), menyalin per chunk keyset 10.000 baris
+yang bisa dilanjutkan (`oniv_tenant_move_table`), lalu mengejar perubahan. `GET /tenants/{id}` menjawab `SYNCING`, lalu
+`READY`, dengan `move_progress`. oniv mencatat `MOVING`, memanggil `POST /tenants/{id}/move/cutover`, dan menunggu
+`DONE` / `FAILED` seperti pindah biasa. Batas di `onevour.tenant.move.*` (`MoveLimits`): kejar 2 jam, maintenance
+cutover 10 menit. **Jangan deploy migrasi skema selama tenant pindah online** (`TenantMoveService.isSyncing`). Rincian:
+[docs/large-tenant-design.md §4](docs/large-tenant-design.md).
 
 Cara `TenantRows` menyalin, sama di semua aplikasi:
 

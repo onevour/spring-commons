@@ -1,6 +1,9 @@
 package com.onevour.core.oniv.tenant;
 
+import com.onevour.core.oniv.tenant.move.ChangeCapture;
 import com.onevour.core.oniv.tenant.move.JdbcMoveStore;
+import com.onevour.core.oniv.tenant.move.MoveLimits;
+import com.onevour.core.oniv.tenant.move.TriggerChangeCapture;
 import com.onevour.core.oniv.tenant.move.MoveStore;
 import com.onevour.core.oniv.tenant.move.TenantDataMover;
 import com.onevour.core.oniv.tenant.move.TenantRows;
@@ -38,6 +41,7 @@ import com.onevour.core.vault.database.VaultDbCredentials;
 import com.zaxxer.hikari.HikariDataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -167,17 +171,25 @@ public class OnivTenantAutoConfiguration {
             });
         }
 
+        /**
+         * pindah DB biasa dan online (2.6.0). Penangkap perubahan baku: trigger ({@link TriggerChangeCapture}, PostgreSQL
+         * dan MariaDB); bean ChangeCapture aplikasi menggantinya. Batas pindah online: onevour.tenant.move.*
+         * ({@link MoveLimits}).
+         */
         @Bean
         public TenantMoveService tenantMoveService(TenantRouting routing, NodeCatalog catalog, TenantPools pools,
                                                    TenantDatabaseCreator creator, TenantSchema schema,
                                                    ObjectProvider<TenantDataMover> mover, MoveStore store,
                                                    TenantDatabaseProperties properties,
-                                                   ExecutorService tenantMoveExecutor) {
+                                                   ExecutorService tenantMoveExecutor, ObjectProvider<ChangeCapture> capture,
+                                                   Environment environment) {
             TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
             });
             TenantRows rows = new TenantRows(properties.getEngine().getDialect(), dataMover);
+            ChangeCapture changes = capture.getIfAvailable(() -> new TriggerChangeCapture(properties.getEngine().getDialect()));
+            MoveLimits limits = Binder.get(environment).bind("onevour.tenant.move", MoveLimits.class).orElseGet(MoveLimits::new);
             return new TenantMoveService(routing, catalog, pools, creator, schema, rows, store, tenantMoveExecutor,
-                    duration -> Thread.sleep(duration.toMillis()), Clock.systemUTC());
+                    duration -> Thread.sleep(duration.toMillis()), Clock.systemUTC(), changes, limits);
         }
 
         @Bean

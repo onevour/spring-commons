@@ -54,6 +54,7 @@ class LargeTenantIT {
 
     private static final String A = "S001";
     private static final String B = "E002";
+    private static final String C = "C003";
 
     @TempDir
     Path archiveFolder;
@@ -85,6 +86,7 @@ class LargeTenantIT {
             long started = System.nanoTime();
             fill(source, postgres, A, 0, parents, children, logs);
             fill(source, postgres, B, 100_000_000L, 200_000, 200_000, 4_000);
+            fill(source, postgres, C, 200_000_000L, 200_000, 200_000, 4_000);
             log(engine, "isi " + (parents + children + logs) + " baris tenant A", started);
 
             List<TenantTable> tables = Arrays.asList(
@@ -117,6 +119,10 @@ class LargeTenantIT {
             log(engine, "salin " + copied + " baris", started);
             assertThat(copied).isEqualTo(parents + children + logs);
 
+            // pindah online 2.6.0: trigger + salin keyset + kejar + cutover, selagi tenant B dan C terus ditulis
+            new TenantRows(dialect, mover).remove(target, tenant);
+            long onlineB = onlineMove(engine, dialect, mover, source, target, tenant, tables, parents, children, logs);
+
             // purge bertahap sambil tenant B dibaca dan ditulis
             Latency baseline = new Latency();
             long before = p95(source, baseline, 200);
@@ -148,12 +154,75 @@ class LargeTenantIT {
                     + Duration.ofNanos(p95During).toMillis() + " ms (" + during.count() + " query)");
 
             assertThat(count(source, "lt_parent", A) + count(source, "lt_child", A) + count(source, "lt_log", A)).isZero();
-            assertThat(count(source, "lt_parent", B)).isEqualTo(200_000 + baseline.inserted() + during.inserted());
+            assertThat(count(source, "lt_parent", B)).isEqualTo(200_000 + onlineB + baseline.inserted() + during.inserted());
             assertThat(count(source, "lt_child", B)).isEqualTo(200_000);
             // ** tiap batch transaksi pendek (termasuk jeda 100 ms antar batch)
             assertThat(Duration.ofNanos(slowest.get())).isLessThan(Duration.ofSeconds(15));
             assertThat(batches.get()).isGreaterThan(total / DeleteThrottle.MAX_BATCH);
         }
+    }
+
+    /**
+     * pindah online A, p95 query B dan C sebelum / selama
+     *
+     * @return baris tenant B yang disisipkan selama langkah ini
+     */
+    private static long onlineMove(Engine engine, DatabaseDialect dialect, TenantDataMover mover, HikariDataSource source,
+                                   HikariDataSource target, RoutedTenant tenant, List<TenantTable> tables, long parents, long children,
+                                   long logs) throws Exception {
+        Latency baseB = new Latency();
+        Latency baseC = new Latency();
+        long beforeB = p95(source, baseB, 200, B);
+        long beforeC = p95(source, baseC, 200, C);
+        Latency duringB = new Latency();
+        Latency duringC = new Latency();
+        AtomicBoolean running = new AtomicBoolean(true);
+        ExecutorService others = Executors.newFixedThreadPool(2);
+        Future<?> writerB = others.submit(() -> useTenant(source, B, running, duringB));
+        Future<?> writerC = others.submit(() -> useTenant(source, C, running, duringC));
+        long started = System.nanoTime();
+        TenantRows rows = new TenantRows(dialect, mover);
+        com.onevour.core.oniv.tenant.move.TriggerChangeCapture capture = new com.onevour.core.oniv.tenant.move.TriggerChangeCapture(dialect);
+        java.util.Map<String, com.onevour.core.oniv.tenant.move.MoveTableProgress> saved = new java.util.concurrent.ConcurrentHashMap<>();
+        com.onevour.core.oniv.tenant.move.CopyProgress progress = new com.onevour.core.oniv.tenant.move.CopyProgress() {
+            @Override
+            public List<com.onevour.core.oniv.tenant.move.MoveTableProgress> tables() {
+                List<com.onevour.core.oniv.tenant.move.MoveTableProgress> list = new ArrayList<>(saved.values());
+                list.sort(java.util.Comparator.comparingInt(com.onevour.core.oniv.tenant.move.MoveTableProgress::getOrdinal));
+                return list;
+            }
+
+            @Override
+            public void save(com.onevour.core.oniv.tenant.move.MoveTableProgress each) {
+                saved.put(each.getTableName(), each);
+            }
+        };
+        try {
+            capture.start(source, target, tenant, tables);
+            long copied = rows.copyOnline(source, target, tenant, progress, capture::captures);
+            capture.copied(source, target, tenant);
+            log(engine, "salin online keyset " + copied + " baris", started);
+            assertThat(capture.awaitCaughtUp(source, target, tenant, changes -> rows.recopy(source, target, tenant, changes),
+                    Duration.ofMinutes(5))).isTrue();
+            long full = rows.cutover(source, target, tenant, progress);
+            log(engine, "pindah online selesai (cutover " + full + " baris tanpa primary key)", started);
+        } finally {
+            capture.stop(source, target, tenant);
+            running.set(false);
+            writerB.get();
+            writerC.get();
+            others.shutdown();
+        }
+        System.out.println("[" + engine + "] pindah online: p95 tenant B sebelum " + Duration.ofNanos(beforeB).toMillis() + " ms, selama "
+                + Duration.ofNanos(duringB.p95()).toMillis() + " ms (" + duringB.count() + " query); tenant C sebelum "
+                + Duration.ofNanos(beforeC).toMillis() + " ms, selama " + Duration.ofNanos(duringC.p95()).toMillis() + " ms ("
+                + duringC.count() + " query)");
+        assertThat(count(target, "lt_parent", A)).isEqualTo(parents);
+        assertThat(count(target, "lt_child", A)).isEqualTo(children);
+        assertThat(count(target, "lt_log", A)).isEqualTo(logs);
+        assertThat(count(target, "lt_parent", B)).isZero();
+        assertThat(capture.installedTriggers(source, A)).isZero();
+        return baseB.inserted() + duringB.inserted();
     }
 
     // ---------------------------------------------------------------- tenant B tetap dipakai
@@ -182,13 +251,18 @@ class LargeTenantIT {
     private static final AtomicLong NEXT_ID = new AtomicLong(900_000_000L);
 
     private static void useTenantB(HikariDataSource db, AtomicBoolean running, Latency latency) {
+        useTenant(db, B, running, latency);
+    }
+
+    private static void useTenant(HikariDataSource db, String company, AtomicBoolean running, Latency latency) {
+        long base = B.equals(company) ? 100_000_000L : 200_000_000L;
         while (running.get()) {
             long id = NEXT_ID.incrementAndGet();
             long started = System.nanoTime();
             try (Connection c = db.getConnection()) {
                 try (PreparedStatement read = c.prepareStatement("SELECT SUM(amount) FROM lt_parent WHERE company_id = ? AND id BETWEEN ? AND ?")) {
-                    read.setString(1, B);
-                    long from = 100_000_000L + (id % 190_000);
+                    read.setString(1, company);
+                    long from = base + (id % 190_000);
                     read.setLong(2, from);
                     read.setLong(3, from + 1_000);
                     read.executeQuery().close();
@@ -196,7 +270,7 @@ class LargeTenantIT {
                 try (PreparedStatement write = c.prepareStatement("INSERT INTO lt_parent (id, company_id, name, amount, created, payload) "
                         + "VALUES (?, ?, 'baru', 1, CURRENT_TIMESTAMP, 'x')")) {
                     write.setLong(1, id);
-                    write.setString(2, B);
+                    write.setString(2, company);
                     write.executeUpdate();
                     latency.inserted.incrementAndGet();
                 }
@@ -208,13 +282,17 @@ class LargeTenantIT {
     }
 
     private static long p95(HikariDataSource db, Latency latency, int samples) {
+        return p95(db, latency, samples, B);
+    }
+
+    private static long p95(HikariDataSource db, Latency latency, int samples, String company) {
         AtomicBoolean running = new AtomicBoolean(true);
         Thread stopper = new Thread(() -> {
             while (latency.count() < samples) Thread.onSpinWait();
             running.set(false);
         });
         stopper.start();
-        useTenantB(db, running, latency);
+        useTenant(db, company, running, latency);
         return latency.p95();
     }
 

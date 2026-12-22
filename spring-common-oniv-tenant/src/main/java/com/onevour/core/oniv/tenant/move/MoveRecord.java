@@ -24,6 +24,20 @@ public class MoveRecord {
     private String targetTier;
     private String error;
     private long updatedAt;
+    /** pindah online (2.6.0): tenant tetap ACTIVE selama salin, cutover diminta oniv */
+    private boolean online;
+    /** pindah online: salin keyset semua tabel selesai (tinggal kejar perubahan) */
+    private boolean synced;
+    private long rowsCopied;
+    private int tablesDone;
+    private int tablesTotal;
+    /** perubahan di asal yang belum disalin ulang (change capture) */
+    private long pendingChanges;
+    /** putaran kejar perubahan */
+    private long rounds;
+    private long startedAt;
+    /** saat cutover diminta (tenant maintenance); 0 = belum */
+    private long cutoverAt;
 
     public static MoveRecord start(String tenantKey, DatabasePlacement source, DatabasePlacement target, long now) {
         MoveRecord record = new MoveRecord();
@@ -41,6 +55,15 @@ public class MoveRecord {
         record.setTargetPort(target.getPort());
         record.setTargetTier(target.getTier().name());
         record.setUpdatedAt(now);
+        record.setStartedAt(now);
+        return record;
+    }
+
+    /** pindah online: mulai dari SYNCING, registry belum MOVING */
+    public static MoveRecord startOnline(String tenantKey, DatabasePlacement source, DatabasePlacement target, long now) {
+        MoveRecord record = start(tenantKey, source, target, now);
+        record.setStage(MoveStage.SYNCING);
+        record.setOnline(true);
         return record;
     }
 
