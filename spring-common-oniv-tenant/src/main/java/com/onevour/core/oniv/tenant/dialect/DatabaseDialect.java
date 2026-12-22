@@ -23,6 +23,17 @@ public interface DatabaseDialect {
     /** URL JDBC untuk perintah tingkat server (CREATE DATABASE): PostgreSQL lewat database postgres */
     String serverUrl(String host, int port);
 
+    /**
+     * {@link #jdbcUrl} dengan TLS wajib dan sertifikat server diverifikasi (CA + nama host), tanpa turun ke plaintext
+     * (pindah DB {@code tls_required}, 2.6.1).
+     *
+     * @param caPath file PEM CA; null = CA baku driver
+     */
+    String verifiedJdbcUrl(String host, int port, String database, String caPath);
+
+    /** {@link #serverUrl} dengan TLS terverifikasi seperti {@link #verifiedJdbcUrl} */
+    String verifiedServerUrl(String host, int port, String caPath);
+
     /** setiap koneksi baru berjalan di UTC, sama dengan JVM dan hibernate.jdbc.time_zone semua aplikasi */
     String sessionInitSql();
 

@@ -78,4 +78,38 @@ class TenantDatabaseCreatorTest {
         // Act + Assert
         assertThat(catchThrowableOfType(() -> creator.ensure(placement), TenantDatabaseException.class).getStatus()).isEqualTo(503);
     }
+
+    @Test
+    void shouldCreateTargetDatabaseOverVerifiedTlsWhenMoveRequiresTls() throws SQLException {
+        // Arrange
+        catalog.setTls(com.onevour.core.oniv.tenant.DatabaseTls.of("/etc/oniv/db-ca.pem"));
+        String[] url = new String[1];
+        TenantDatabaseCreator creator = creator(url);
+        when(result.next()).thenReturn(false);
+
+        // Act
+        creator.ensure(placement, true);
+
+        // Assert
+        assertThat(url[0]).isEqualTo("jdbc:postgresql://pg:5432/postgres?sslmode=verify-full&sslrootcert=/etc/oniv/db-ca.pem");
+    }
+
+    @Test
+    void shouldFailWithTlsCodeAndNeverRetryPlaintextWhenProvisionerTlsFails() {
+        // Arrange
+        java.util.List<String> urls = new java.util.ArrayList<>();
+        TenantDatabaseCreator creator = new TenantDatabaseCreator(catalog, (u, c) -> {
+            urls.add(u);
+            throw new SQLException("SSL error", new javax.net.ssl.SSLHandshakeException("PKIX path building failed"));
+        });
+
+        // Act
+        com.onevour.core.oniv.tenant.MoveTlsException e = catchThrowableOfType(() -> creator.ensure(placement, true),
+                com.onevour.core.oniv.tenant.MoveTlsException.class);
+
+        // Assert
+        assertThat(e.getError()).isEqualTo(com.onevour.core.oniv.tenant.MoveTlsException.FAILED);
+        assertThat(e.getMessage()).startsWith("MOVE_TLS_FAILED: verifikasi TLS server DB pg-1/erp_t1 gagal");
+        assertThat(urls).containsExactly("jdbc:postgresql://pg:5432/postgres?sslmode=verify-full");
+    }
 }

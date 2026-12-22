@@ -124,7 +124,7 @@ class ProvisioningControllerTest {
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
                         .contentType(MediaType.APPLICATION_JSON).content("{\"database\":{\"key\":\"n2\",\"name\":\"x\"}}"))
                 .andExpect(status().isAccepted());
-        verify(moves).move(eq(tenant), any(), eq(false));
+        verify(moves).move(eq(tenant), any(), eq(false), eq(false));
         mvc.perform(put("/api/internal/provisioning/tenants/4-A/codes").header(ProvisioningKeyGuard.HEADER, KEY)
                         .contentType(MediaType.APPLICATION_JSON).content("{\"company_code\":\"4\",\"site_code\":\"JTS0011\"}"))
                 .andExpect(status().isOk())
@@ -143,7 +143,7 @@ class ProvisioningControllerTest {
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
                         .contentType(MediaType.APPLICATION_JSON).content("{\"database\":{\"key\":\"n2\",\"name\":\"x\"},\"online\":true}"))
                 .andExpect(status().isAccepted());
-        verify(moves).move(eq(tenant), any(), eq(true));
+        verify(moves).move(eq(tenant), any(), eq(true), eq(false));
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/move/cutover").header(ProvisioningKeyGuard.HEADER, KEY))
                 .andExpect(status().isAccepted());
         verify(moves).cutover(tenant);
@@ -161,7 +161,7 @@ class ProvisioningControllerTest {
                         new com.onevour.core.oniv.tenant.move.TenantRows.FullCopy("tax", "NOT_CAPTURED", 20)),
                 new com.onevour.core.oniv.tenant.move.MoveLimits());
         doThrow(new com.onevour.core.oniv.tenant.move.OnlineMoveNotSuitableException(estimate))
-                .when(moves).move(eq(tenant), any(), eq(true));
+                .when(moves).move(eq(tenant), any(), eq(true), eq(false));
 
         // Act + Assert
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
@@ -176,6 +176,39 @@ class ProvisioningControllerTest {
                 .andExpect(jsonPath("$.cutover_estimate_seconds").value(16))
                 .andExpect(jsonPath("$.full_copy_max_rows").value(100_000))
                 .andExpect(jsonPath("$.cutover_target_seconds").value(300));
+    }
+
+    @Test
+    void shouldPassTlsRequiredToMove() throws Exception {
+        // Arrange
+        RoutedTenant tenant = new RoutedTenant(new RegistryTenant(), null);
+        when(service.require("4-A")).thenReturn(tenant);
+
+        // Act
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"database\":{\"key\":\"n2\",\"name\":\"x\"},\"online\":true,\"tls_required\":true}"))
+                .andExpect(status().isAccepted());
+
+        // Assert
+        verify(moves).move(eq(tenant), any(), eq(true), eq(true));
+    }
+
+    @Test
+    void shouldAnswer422WithTlsErrorCodeWhenTlsMoveIsRefused() throws Exception {
+        // Arrange
+        RoutedTenant tenant = new RoutedTenant(new RegistryTenant(), null);
+        when(service.require("4-A")).thenReturn(tenant);
+        doThrow(new com.onevour.core.oniv.tenant.MoveTlsException(com.onevour.core.oniv.tenant.MoveTlsException.REQUIRED,
+                "server DB asal n1/csa_shared tidak menerima TLS", null)).when(moves).move(eq(tenant), any(), eq(false), eq(true));
+
+        // Act + Assert
+        mvc.perform(post("/api/internal/provisioning/tenants/4-A/move").header(ProvisioningKeyGuard.HEADER, KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"database\":{\"key\":\"n2\",\"name\":\"x\"},\"tls_required\":true}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.error").value("MOVE_TLS_REQUIRED"))
+                .andExpect(jsonPath("$.message").value("MOVE_TLS_REQUIRED: server DB asal n1/csa_shared tidak menerima TLS"));
     }
 
     @Test

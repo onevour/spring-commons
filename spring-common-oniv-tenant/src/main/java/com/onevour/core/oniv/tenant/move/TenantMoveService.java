@@ -1,6 +1,7 @@
 package com.onevour.core.oniv.tenant.move;
 
 import com.onevour.core.oniv.tenant.DatabasePlacement;
+import com.onevour.core.oniv.tenant.MoveTlsException;
 import com.onevour.core.oniv.tenant.NodeCatalog;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
@@ -60,6 +61,12 @@ import java.util.function.Predicate;
  * Restart: SYNCING lanjut dari progres per tabel (trigger yang hilang dipasang lagi, tabelnya disalin ulang), CUTOVER
  * diulang. Gagal sebelum SWITCHING = penangkap dilepas, salinan di tujuan dihapus, FAILED; tenant tetap di asal.
  * Aplikasi tidak boleh deploy migrasi skema selama tenant {@link #isSyncing}.
+ * <p>
+ * Pindah wajib TLS (2.6.1, body {@code tls_required: true}, pindah lintas data center): semua koneksi pindah ke asal dan
+ * tujuan (salin, penangkap, Flyway tujuan, provisioner CREATE DATABASE, hapus) memakai pool / URL TLS terverifikasi
+ * terpisah ({@link TenantPools#getVerified}). Sebelum apa pun dibuat, asal dan tujuan dicoba lewat TLS; gagal =
+ * {@link MoveTlsException} 422 tanpa catatan pindah. Gagal TLS di tengah pindah = FAILED dengan kode yang sama di
+ * {@code move_error}. Tidak pernah turun ke plaintext. Tanpa tls_required = koneksi persis seperti 2.6.0.
  * <p>
  * Banyak instance: setiap pekerjaan pindah dijalankan satu pemilik ({@link MoveStore#claim}, seperti purge). Pemilik
  * mengirim heartbeat tiap {@link MoveLimits#getOwnerHeartbeat()}; heartbeat lebih tua dari
@@ -286,6 +293,16 @@ public class TenantMoveService {
      *                                 online tanpa {@link ChangeCapture}
      */
     public void move(RoutedTenant tenant, Map<String, Object> database, boolean online) {
+        move(tenant, database, online, false);
+    }
+
+    /**
+     * Terima permintaan pindah; {@code tlsRequired} = semua koneksi pindah wajib TLS terverifikasi (2.6.1).
+     *
+     * @throws MoveTlsException 422 MOVE_TLS_REQUIRED / MOVE_TLS_FAILED bila asal atau tujuan tidak bisa dihubungi lewat
+     *                          TLS terverifikasi; tidak ada catatan pindah, trigger, maupun salinan yang dibuat
+     */
+    public void move(RoutedTenant tenant, Map<String, Object> database, boolean online, boolean tlsRequired) {
         if (online && !capture.isSupported()) throw new NotSupportedException("online move");
         DatabasePlacement target = DatabasePlacement.fromPayload(database, catalog.getEngine());
         if (target.getName() == null) throw new TenantDatabaseException(400, "database.name tujuan wajib diisi");
@@ -293,7 +310,13 @@ public class TenantMoveService {
         if (source == null) throw new TenantDatabaseException(409, "tenant " + tenant.getTenantKey() + " belum punya database");
         Optional<MoveRecord> running = store.find(tenant.getTenantKey()).filter(r -> r.getStage().isRunning());
         if (running.isPresent()) {
-            if (running.get().target().equals(target)) return;
+            if (running.get().target().equals(target)) {
+                if (tlsRequired && !running.get().isTlsRequired()) {
+                    throw new TenantDatabaseException(409, "pindah DB tenant " + tenant.getTenantKey() + " ke " + target.poolKey()
+                            + " sedang berjalan tanpa TLS; pindah wajib TLS (tls_required) tidak bisa menumpang, batalkan dulu");
+                }
+                return;
+            }
             throw new TenantDatabaseException(409, "pindah DB tenant " + tenant.getTenantKey() + " ke "
                     + running.get().target().poolKey() + " sedang berjalan");
         }
@@ -302,14 +325,18 @@ public class TenantMoveService {
             return;
         }
         catalog.learn(target);
+        if (tlsRequired) verifyTls(tenant.getTenantKey(), source, target);
         if (online) {
             // ** cek awal sebelum trigger / salinan apa pun: salin utuh saat cutover harus kecil
-            FullCopyEstimate estimate = FullCopyEstimate.of(mover.fullCopies(pools.get(source), tenant, capture::captures, null), limits);
+            FullCopyEstimate estimate = FullCopyEstimate.of(mover.fullCopies(tlsRequired ? pools.getVerified(source) : pools.get(source),
+                    tenant, capture::captures, null), limits);
             if (!estimate.isSuitable()) {
                 log.warn("pindah DB online tenant {} ditolak: {}", tenant.getTenantKey(), estimate.message());
+                if (tlsRequired) pools.closeVerified(source);
                 throw new OnlineMoveNotSuitableException(estimate);
             }
             MoveRecord record = MoveRecord.startOnline(tenant.getTenantKey(), source, target, clock.millis());
+            record.setTlsRequired(tlsRequired);
             apply(record, estimate);
             store.clearTables(tenant.getTenantKey());
             store.save(record);
@@ -319,10 +346,64 @@ public class TenantMoveService {
             return;
         }
         MoveRecord record = MoveRecord.start(tenant.getTenantKey(), source, target, clock.millis());
+        record.setTlsRequired(tlsRequired);
         store.save(record);
         claimNew(tenant.getTenantKey());
         log.info("pindah DB tenant {}: {} -> {}", tenant.getTenantKey(), source.poolKey(), target.poolKey());
         dispatch(tenant.getTenantKey(), r -> r.getStage() == MoveStage.READ_ONLY, this::run);
+    }
+
+    /**
+     * cek awal pindah wajib TLS: satu koneksi TLS terverifikasi ke database asal (user runtime) dan ke server tujuan
+     * (user provisioner; database tujuan belum tentu ada). Gagal = pool TLS ditutup, tanpa catatan pindah.
+     */
+    private void verifyTls(String key, DatabasePlacement source, DatabasePlacement target) {
+        try {
+            try (java.sql.Connection ignored = pools.getVerified(source).getConnection()) {
+                log.info("pindah DB tenant {}: TLS terverifikasi ke asal {} berhasil", key, source.poolKey());
+            } catch (java.sql.SQLException | RuntimeException e) {
+                Optional<MoveTlsException> tls = MoveTlsException.classify(e, "asal " + source.poolKey());
+                if (tls.isPresent()) throw tls.get();
+                throw new TenantDatabaseException(503, "database asal " + source.poolKey() + " tidak bisa dihubungi lewat TLS: "
+                        + e.getMessage(), e);
+            }
+            creator.exists(target, true);
+            log.info("pindah DB tenant {}: TLS terverifikasi ke tujuan {} berhasil", key, target.poolKey());
+        } catch (RuntimeException e) {
+            pools.closeVerified(source);
+            log.warn("pindah DB tenant {} wajib TLS ditolak: {}", key, e.getMessage());
+            throw e;
+        }
+    }
+
+    /** pool database asal pindah: TLS terverifikasi bila tls_required, selain itu pool biasa seperti 2.6.0 */
+    private DataSource sourcePool(MoveRecord record) {
+        return record.isTlsRequired() ? pools.getVerified(record.source()) : pools.get(record.source());
+    }
+
+    private DataSource targetPool(MoveRecord record) {
+        return record.isTlsRequired() ? pools.getVerified(record.target()) : pools.get(record.target());
+    }
+
+    /** pesan gagal pindah; pindah wajib TLS = kode MOVE_TLS_* bila penyebabnya TLS */
+    private static String failure(MoveRecord record, RuntimeException e) {
+        if (record.isTlsRequired()) {
+            Optional<MoveTlsException> tls = MoveTlsException.classify(e, record.source().poolKey() + " / " + record.target().poolKey());
+            if (tls.isPresent()) return tls.get().getMessage();
+        }
+        return e.getMessage();
+    }
+
+    /** buat database tujuan; tls_required = koneksi provisioner TLS terverifikasi, selain itu seperti 2.6.0 */
+    private void ensureTarget(MoveRecord record) {
+        if (record.isTlsRequired()) creator.ensure(record.target(), true);
+        else creator.ensure(record.target());
+    }
+
+    private void closeTls(MoveRecord record) {
+        if (!record.isTlsRequired()) return;
+        pools.closeVerified(record.source());
+        pools.closeVerified(record.target());
     }
 
     /** pindah baru: tidak ada pindah berjalan, jadi sisa klaim lama (pindah selesai) diambil paksa */
@@ -402,11 +483,11 @@ public class TenantMoveService {
             settle();
             stage(record, MoveStage.COPYING, null);
             RoutedTenant tenant = routing.require(record.getTenantKey());
-            creator.ensure(target);
-            DataSource destination = pools.get(target);
+            ensureTarget(record);
+            DataSource destination = targetPool(record);
             schema.migrate(destination, tenant);
             mover.remove(destination, tenant);
-            mover.copy(pools.get(record.source()), destination, tenant);
+            mover.copy(sourcePool(record), destination, tenant);
             stage(record, MoveStage.SWITCHING, null);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -416,7 +497,7 @@ public class TenantMoveService {
             throw e;
         } catch (RuntimeException e) {
             log.error("pindah DB tenant {} gagal saat {}", record.getTenantKey(), record.getStage(), e);
-            abandon(record, shorten(e.getMessage()));
+            abandon(record, shorten(failure(record, e)));
             return;
         } finally {
             pools.unpin(target);
@@ -439,9 +520,9 @@ public class TenantMoveService {
         pools.pin(record.source());
         try {
             RoutedTenant tenant = routing.require(key);
-            DataSource from = pools.get(record.source());
-            creator.ensure(target);
-            DataSource to = pools.get(target);
+            DataSource from = sourcePool(record);
+            ensureTarget(record);
+            DataSource to = targetPool(record);
             if (record.getStage() == MoveStage.SYNCING) {
                 schema.migrate(to, tenant);
                 // ** progres kosong = pindah baru: sisa salinan lama di tujuan dibuang dulu
@@ -460,7 +541,7 @@ public class TenantMoveService {
             throw e;
         } catch (RuntimeException e) {
             log.error("pindah DB online tenant {} gagal saat {}", key, record.getStage(), e);
-            abandon(record, shorten(e.getMessage()));
+            abandon(record, shorten(failure(record, e)));
             return;
         } finally {
             pools.unpin(target);
@@ -693,7 +774,7 @@ public class TenantMoveService {
     private void release(MoveRecord record) {
         try {
             routing.find(record.getTenantKey()).ifPresent(tenant -> {
-                capture.stop(pools.get(record.source()), pools.get(record.target()), tenant);
+                capture.stop(sourcePool(record), targetPool(record), tenant);
                 log.info("sisa penangkap pindah DB tenant {} di {} dibersihkan", record.getTenantKey(), record.source().poolKey());
             });
         } catch (RuntimeException e) {
@@ -711,7 +792,7 @@ public class TenantMoveService {
             if (record.getStage() == MoveStage.SWITCHING && !awaitSwitch(record)) return;
             settle();
             RoutedTenant tenant = routing.require(record.getTenantKey());
-            mover.remove(pools.get(record.source()), tenant);
+            mover.remove(sourcePool(record), tenant);
             stage(record, MoveStage.DONE, null);
             if (record.isOnline()) store.clearTables(record.getTenantKey());
             log.info("pindah DB tenant {} selesai: {}", record.getTenantKey(), record.target().poolKey());
@@ -722,10 +803,11 @@ public class TenantMoveService {
         } catch (RuntimeException e) {
             // ** registry sudah di tujuan: tenant tetap dipakai, hanya pembersihan asal yang tertunda (dicoba saat restart)
             log.error("pembersihan asal pindah DB tenant {} gagal", record.getTenantKey(), e);
-            record.setError(shorten(e.getMessage()));
+            record.setError(shorten(failure(record, e)));
             store.save(record);
         } finally {
             pools.unpin(record.source());
+            closeTls(record);
         }
     }
 
@@ -763,12 +845,13 @@ public class TenantMoveService {
         checkOwner(record.getTenantKey());
         if (record.isOnline()) release(record);
         try {
-            routing.find(record.getTenantKey()).ifPresent(tenant -> mover.remove(pools.get(record.target()), tenant));
+            routing.find(record.getTenantKey()).ifPresent(tenant -> mover.remove(targetPool(record), tenant));
         } catch (RuntimeException e) {
             log.warn("salinan tenant {} di {} tidak bisa dihapus: {}", record.getTenantKey(), record.target().poolKey(), e.getMessage());
         }
         if (record.isOnline()) store.clearTables(record.getTenantKey());
         stage(record, MoveStage.FAILED, error);
+        closeTls(record);
         log.warn("pindah DB tenant {} dibatalkan: {}", record.getTenantKey(), error);
     }
 

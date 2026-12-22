@@ -18,6 +18,17 @@ public class ProvisionMoveRequest {
      */
     private Boolean online;
 
+    /**
+     * 2.6.1, opsional: true = semua koneksi pindah ke server asal dan tujuan wajib TLS dengan sertifikat diverifikasi
+     * (oniv mengirim true untuk pindah lintas data center). Server tanpa TLS / verifikasi gagal = pindah gagal
+     * MOVE_TLS_REQUIRED / MOVE_TLS_FAILED, tidak pernah plaintext. null / false = koneksi seperti 2.6.0
+     */
+    private Boolean tlsRequired;
+
+    public boolean isTlsRequiredMove() {
+        return Boolean.TRUE.equals(tlsRequired);
+    }
+
     public boolean isOnlineMove() {
         return Boolean.TRUE.equals(online);
     }

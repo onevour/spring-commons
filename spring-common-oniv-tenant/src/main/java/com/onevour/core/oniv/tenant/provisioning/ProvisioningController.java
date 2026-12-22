@@ -2,6 +2,7 @@ package com.onevour.core.oniv.tenant.provisioning;
 
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
+import com.onevour.core.oniv.tenant.MoveTlsException;
 import com.onevour.core.oniv.tenant.move.FullCopyEstimate;
 import com.onevour.core.oniv.tenant.move.OnlineMoveNotSuitableException;
 import com.onevour.core.oniv.tenant.move.TenantMoveService;
@@ -134,7 +135,7 @@ public class ProvisioningController {
     public ResponseEntity<Void> move(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
                                      @PathVariable("id") String id, @RequestBody ProvisionMoveRequest request) {
         guard.check(key);
-        moves.move(service.require(id), request.getDatabase(), request.isOnlineMove());
+        moves.move(service.require(id), request.getDatabase(), request.isOnlineMove(), request.isTlsRequiredMove());
         return ResponseEntity.accepted().build();
     }
 
@@ -312,6 +313,7 @@ public class ProvisioningController {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("code", e.getStatus());
         if (e instanceof NotSupportedException) body.put("error", NotSupportedException.ERROR);
+        if (e instanceof MoveTlsException) body.put("error", ((MoveTlsException) e).getError());
         body.put("message", e.getMessage());
         if (e instanceof OnlineMoveNotSuitableException) {
             FullCopyEstimate estimate = ((OnlineMoveNotSuitableException) e).getEstimate();

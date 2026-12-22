@@ -24,6 +24,9 @@ public class NodeCatalog {
 
     private final Map<String, Node> nodes = new ConcurrentHashMap<>();
 
+    /** TLS terverifikasi untuk koneksi pindah DB tls_required (app.database.tls.ca-path) */
+    private volatile DatabaseTls tls = DatabaseTls.DEFAULT;
+
     /** key node database utama aplikasi (dari registry); null sebelum diketahui */
     private volatile String mainKey;
 
@@ -34,6 +37,14 @@ public class NodeCatalog {
 
     public Engine getEngine() {
         return engine;
+    }
+
+    public DatabaseTls getTls() {
+        return tls;
+    }
+
+    public void setTls(DatabaseTls tls) {
+        this.tls = tls == null ? DatabaseTls.DEFAULT : tls;
     }
 
     /** node database utama aplikasi; role Vault tanpa akhiran node */

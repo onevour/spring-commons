@@ -21,6 +21,21 @@ public class PostgresDialect implements DatabaseDialect {
         return "jdbc:postgresql://" + host + ":" + port + "/postgres";
     }
 
+    /** verify-full: TLS wajib, sertifikat dicek terhadap CA dan nama host; tanpa sslrootcert = ~/.postgresql/root.crt */
+    static String verifiedParams(String caPath) {
+        return "?sslmode=verify-full" + (caPath == null ? "" : "&sslrootcert=" + caPath);
+    }
+
+    @Override
+    public String verifiedJdbcUrl(String host, int port, String database, String caPath) {
+        return jdbcUrl(host, port, database) + verifiedParams(caPath);
+    }
+
+    @Override
+    public String verifiedServerUrl(String host, int port, String caPath) {
+        return serverUrl(host, port) + verifiedParams(caPath);
+    }
+
     @Override
     public String sessionInitSql() {
         return "SET TIME ZONE 'UTC'";

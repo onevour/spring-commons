@@ -32,6 +32,9 @@ public class TenantDatabaseProperties {
      */
     private String sessionInitSql;
 
+    /** TLS terverifikasi pindah DB tls_required (2.6.1); nilai bersama per lingkungan, bukan per aplikasi */
+    private Tls tls = new Tls();
+
     /** hanya profil local (laptop, tes); profil lain menolak start bila diisi */
     private Local local = new Local();
 
@@ -41,6 +44,17 @@ public class TenantDatabaseProperties {
 
         /** role runtime node utama, mis. csa-express-api; node lain = &lt;role&gt;-&lt;node&gt; */
         private String role;
+    }
+
+    @Getter
+    @Setter
+    public static class Tls {
+
+        /**
+         * file PEM CA server DB untuk verifikasi sertifikat (PostgreSQL sslrootcert, MariaDB serverSslCert). Kosong =
+         * PostgreSQL ~/.postgresql/root.crt, MariaDB truststore JVM
+         */
+        private String caPath;
     }
 
     @Getter

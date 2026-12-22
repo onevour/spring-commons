@@ -35,6 +35,15 @@ public final class Node {
         return engine.getDialect().serverUrl(host, port);
     }
 
+    /** URL JDBC dengan TLS terverifikasi (pindah DB tls_required) */
+    public String verifiedJdbcUrl(String database, DatabaseTls tls) {
+        return engine.getDialect().verifiedJdbcUrl(host, port, database, tls.getCaPath());
+    }
+
+    public String verifiedServerUrl(DatabaseTls tls) {
+        return engine.getDialect().verifiedServerUrl(host, port, tls.getCaPath());
+    }
+
     public String getKey() {
         return key;
     }

@@ -43,6 +43,11 @@ public class MoveRecord {
     private long fullCopyRows;
     /** perkiraan lama salin utuh saat cutover (detik) */
     private long cutoverEstimateSeconds;
+    /**
+     * 2.6.1: semua koneksi pindah ke asal dan tujuan wajib TLS terverifikasi (body move tls_required, pindah lintas
+     * data center); false = koneksi seperti 2.6.0
+     */
+    private boolean tlsRequired;
 
     public static MoveRecord start(String tenantKey, DatabasePlacement source, DatabasePlacement target, long now) {
         MoveRecord record = new MoveRecord();

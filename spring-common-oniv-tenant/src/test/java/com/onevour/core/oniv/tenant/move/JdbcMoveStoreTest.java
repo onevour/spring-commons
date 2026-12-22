@@ -94,4 +94,25 @@ class JdbcMoveStoreTest {
         assertThat(kept).isTrue();
         assertThat(free).isTrue();
     }
+
+    @Test
+    void shouldKeepTlsRequiredSoResumedMoveStaysOnTls() {
+        // Arrange
+        JdbcDataSource db = database();
+        JdbcMoveStore store = new JdbcMoveStore(db);
+        MoveRecord tls = MoveRecord.start("4-A", source, target, 10);
+        tls.setTlsRequired(true);
+        MoveRecord plain = MoveRecord.start("4-B", source, target, 10);
+
+        // Act
+        store.save(tls);
+        store.save(plain);
+        tls.setStage(MoveStage.SWITCHING);
+        store.save(tls);
+
+        // Assert
+        JdbcMoveStore restarted = new JdbcMoveStore(db);
+        assertThat(restarted.find("4-A").get().isTlsRequired()).isTrue();
+        assertThat(restarted.find("4-B").get().isTlsRequired()).isFalse();
+    }
 }

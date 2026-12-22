@@ -26,7 +26,13 @@ public class TenantPools implements AutoCloseable {
 
     private final Map<String, Pool> pools = new ConcurrentHashMap<>();
 
-    /** pool yang sedang dipakai pindah DB: tidak ditutup {@link #retain} walau belum ada tenant di sana */
+    /** akhiran kunci pool TLS terverifikasi (hanya pindah DB tls_required); tenant tidak pernah memakainya */
+    static final String VERIFIED = "#tls";
+
+    /**
+     * database yang sedang dipakai pindah DB (kunci pool biasa): pool biasa dan pool TLS-nya tidak ditutup
+     * {@link #retain} walau belum ada tenant di sana
+     */
     private final Set<String> pinned = ConcurrentHashMap.newKeySet();
 
     /** SQL aplikasi setelah SQL dialek di setiap koneksi baru (app.database.session-init-sql); null = tidak ada */
@@ -56,11 +62,30 @@ public class TenantPools implements AutoCloseable {
         }).dataSource;
     }
 
-    /** tutup pool yang tidak dipakai tenant mana pun lagi (setelah pindah / purge) */
+    /**
+     * pool database tenant khusus pindah DB tls_required (2.6.1): TLS wajib dan sertifikat server diverifikasi
+     * ({@link Node#verifiedJdbcUrl}). Terpisah dari pool biasa, sehingga koneksi pindah tidak pernah memakai pool tanpa
+     * TLS dan pool biasa tenant tidak berubah.
+     */
+    public DataSource getVerified(DatabasePlacement placement) {
+        return pools.computeIfAbsent(placement.poolKey() + VERIFIED, key -> {
+            Node node = catalog.learn(placement);
+            log.info("pool database tenant {} (TLS terverifikasi) dibuka di {}", key, node);
+            return new Pool(node.getKey(), openVerified(node, placement.getName()));
+        }).dataSource;
+    }
+
+    /** tutup pool TLS pindah DB setelah pindah selesai / batal */
+    public void closeVerified(DatabasePlacement placement) {
+        close(placement.poolKey() + VERIFIED);
+    }
+
+    /** tutup pool yang tidak dipakai tenant mana pun lagi (setelah pindah / purge); pool TLS hanya ikut kunci pin-nya */
     public void retain(Collection<String> usedPoolKeys) {
         Set<String> used = new HashSet<>(usedPoolKeys);
         for (String key : pools.keySet()) {
-            if (!used.contains(key) && !pinned.contains(key)) close(key);
+            String database = key.endsWith(VERIFIED) ? key.substring(0, key.length() - VERIFIED.length()) : key;
+            if (!used.contains(key) && !pinned.contains(database)) close(key);
         }
     }
 
@@ -90,10 +115,19 @@ public class TenantPools implements AutoCloseable {
 
     /** pool Hikari dengan user runtime node dari Vault */
     protected DataSource open(Node node, String database) {
+        return hikari("tenant-" + node.getKey() + "-" + database, node, node.jdbcUrl(database));
+    }
+
+    /** pool Hikari TLS terverifikasi untuk pindah DB tls_required, user runtime node yang sama */
+    protected DataSource openVerified(Node node, String database) {
+        return hikari("tenant-" + node.getKey() + "-" + database + "-tls", node, node.verifiedJdbcUrl(database, catalog.getTls()));
+    }
+
+    private DataSource hikari(String name, Node node, String url) {
         HikariDataSource pool = new HikariDataSource();
-        pool.setPoolName("tenant-" + node.getKey() + "-" + database);
+        pool.setPoolName(name);
         pool.setDriverClassName(node.getEngine().getDialect().driverClassName());
-        pool.setJdbcUrl(node.jdbcUrl(database));
+        pool.setJdbcUrl(url);
         pool.setConnectionInitSql(sessionInitSql(node.getEngine(), appSessionSql));
         pool.setMaximumPoolSize(MAX_POOL);
         pool.setMinimumIdle(1);

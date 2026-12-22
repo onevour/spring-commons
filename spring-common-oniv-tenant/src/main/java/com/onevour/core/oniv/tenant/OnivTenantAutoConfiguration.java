@@ -102,6 +102,7 @@ public class OnivTenantAutoConfiguration {
     @Bean
     public NodeCatalog nodeCatalog(TenantDatabaseProperties properties, NodeCredentials credentials, MainDatabase main) {
         NodeCatalog catalog = new NodeCatalog(properties.getEngine(), credentials);
+        catalog.setTls(DatabaseTls.of(properties.getTls().getCaPath()));
         catalog.setMain(main.node());
         return catalog;
     }

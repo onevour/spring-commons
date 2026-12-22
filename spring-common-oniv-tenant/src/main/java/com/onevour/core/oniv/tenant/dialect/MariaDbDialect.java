@@ -25,6 +25,24 @@ public class MariaDbDialect implements DatabaseDialect {
         return "jdbc:mariadb://" + host + ":" + port + "/" + PARAMS;
     }
 
+    /**
+     * Connector/J 3.x: sslMode=verify-full = TLS wajib, sertifikat dicek terhadap CA dan nama host; tanpa serverSslCert
+     * = truststore JVM
+     */
+    static String verifiedParams(String caPath) {
+        return "&sslMode=verify-full" + (caPath == null ? "" : "&serverSslCert=" + caPath);
+    }
+
+    @Override
+    public String verifiedJdbcUrl(String host, int port, String database, String caPath) {
+        return jdbcUrl(host, port, database) + verifiedParams(caPath);
+    }
+
+    @Override
+    public String verifiedServerUrl(String host, int port, String caPath) {
+        return serverUrl(host, port) + verifiedParams(caPath);
+    }
+
     @Override
     public String sessionInitSql() {
         return "SET time_zone = '+00:00'";

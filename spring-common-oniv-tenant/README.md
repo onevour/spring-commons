@@ -119,6 +119,10 @@ Nilai lain sudah ditetapkan library dan tidak bisa diubah per aplikasi:
 | zona waktu sesi | PostgreSQL `SET TIME ZONE 'UTC'`, MariaDB `SET time_zone = '+00:00'` |
 | cache site per tenant | 30 detik; registry tidak terjangkau = daftar terakhir dipakai |
 
+Satu-satunya nilai TLS (2.6.1), bersama per lingkungan di Consul `config/application,<profile>`, bukan per aplikasi:
+`app.database.tls.ca-path` = file PEM CA server DB untuk pindah wajib TLS (lihat "Pindah wajib TLS (2.6.1)"). Kosong =
+PostgreSQL `~/.postgresql/root.crt` user proses, MariaDB truststore JVM. Hanya huruf, angka, `_ . / : \ -`.
+
 ## Database utama dan database tenant
 
 **Database utama** adalah database `reg_database` aplikasi itu yang bertanda `is_main` di registry (migrasi registry
@@ -277,7 +281,7 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | PUT | `/tenants/{id}/codes` | 200 `{site_id}` |
 | POST | `/tenants/{id}/suspend` | 204; body `{reason, mode}`, `mode` = `SUSPENDED` (default) atau `READ_ONLY` |
 | POST | `/tenants/{id}/resume` | 204 |
-| POST | `/tenants/{id}/move` | 202; pindah berjalan di latar. Body `{database, online}`; `online: true` = pindah online (2.6.0) |
+| POST | `/tenants/{id}/move` | 202; pindah berjalan di latar. Body `{database, online, tls_required}`; `online: true` = pindah online (2.6.0); `tls_required: true` = semua koneksi pindah TLS terverifikasi (2.6.1), 422 `MOVE_TLS_REQUIRED` / `MOVE_TLS_FAILED` bila cek awal TLS gagal |
 | POST | `/tenants/{id}/move/cutover` | (2.6.0) 202; pindah online yang `READY`, setelah oniv mencatat `MOVING` |
 | POST | `/tenants/{id}/placement/evict` | 204; baca ulang tenant dari registry |
 | POST | `/tenants/{tenantKey}/purge` | (2.4.0) 200 `{tenant_key, status, mode, tables, rows, duration_ms}`; body `{oniv_tenant_id, reason}`. Lihat [Purge](#purge-240) |
@@ -353,6 +357,36 @@ Bila gagal sebelum registry diganti, tenant tetap di database asal dan salinan d
 pindah yang terputus di `READ_ONLY` / `COPYING` ditandai `FAILED`, sedangkan yang terputus di `SWITCHING` / `CLEANING`
 dilanjutkan.
 
+### Pindah wajib TLS (2.6.1)
+
+Pindah lintas data center wajib TLS. Library tidak tahu letak data center server DB, jadi oniv-account (yang mencatat
+`data_center` dan `tls_required` per server DB) mengirim field opsional `tls_required` di body move, untuk pindah biasa
+maupun online:
+
+```json
+{"database": {"key": "pg-sgp", "name": "erp_4_a", "host": "...", "port": 5432, "tier": "DEDICATED"},
+ "online": true, "tls_required": true}
+```
+
+`tls_required: true`:
+
+1. **Semua** koneksi pindah ke asal dan tujuan memakai TLS dengan sertifikat diverifikasi (CA + nama host): salin,
+   trigger penangkap, Flyway tujuan, hapus salinan / asal (pool terpisah `TenantPools.getVerified`, user runtime
+   sama), dan `CREATE DATABASE` tujuan (user provisioner, `TenantDatabaseCreator.ensure(placement, true)`).
+   - PostgreSQL: `sslmode=verify-full` (+ `sslrootcert=<app.database.tls.ca-path>`).
+   - MariaDB Connector/J 3.x: `sslMode=verify-full` (+ `serverSslCert=<app.database.tls.ca-path>`).
+2. Cek awal sinkron sebelum catatan pindah, trigger, atau salinan dibuat: satu koneksi TLS ke database asal dan ke
+   server tujuan. Gagal = `422` dengan `error`:
+   - `MOVE_TLS_REQUIRED`: server DB tidak menerima TLS;
+   - `MOVE_TLS_FAILED`: verifikasi gagal (CA tidak dipercaya, nama host tidak cocok, file CA tidak terbaca, handshake).
+3. Gagal TLS di tengah pindah = `FAILED` seperti gagal lain, `move_error` diawali kode yang sama. **Tidak pernah**
+   dicoba ulang tanpa TLS.
+4. Disimpan di `oniv_tenant_move.tls_required`: pindah yang dilanjutkan setelah restart tetap TLS. Permintaan
+   `tls_required` ke tujuan yang sama dengan pindah tanpa TLS yang sedang berjalan = `409`.
+
+Tanpa `tls_required` (pindah di dalam satu data center, atau oniv lama) = URL dan pool persis seperti 2.6.0. Koneksi
+runtime aplikasi ke database tenant setelah pindah tidak diubah 2.6.1.
+
 ## Status tenant dan maintenance
 
 | Status registry | Library | Aplikasi (filter / interceptor) |
@@ -408,7 +442,7 @@ provisioning. Aturan yang sama di semua aplikasi:
 | 403 | kunci provisioning salah atau API provisioning mati |
 | 404 | tenant atau database tidak terdaftar di registry; dengan `"error": "NOT_IMPLEMENTED"`: fitur tidak disediakan aplikasi (hook tidak di-override) |
 | 409 | tenant belum punya database, pindah lain sedang berjalan, atau tenant sedang maintenance |
-| 422 | engine database tidak cocok dengan aplikasi |
+| 422 | engine database tidak cocok dengan aplikasi; dengan `"error": "MOVE_TLS_REQUIRED"` / `"MOVE_TLS_FAILED"`: pindah `tls_required` tidak bisa TLS terverifikasi ke asal / tujuan (2.6.1) |
 | 423 | tenant tidak aktif (SUSPENDED) saat membuka database |
 | 503 | tenant sedang maintenance (pindah database) |
 

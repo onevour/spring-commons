@@ -5,6 +5,7 @@ import com.onevour.core.oniv.tenant.NodeCatalog;
 import com.onevour.core.oniv.tenant.Node;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.dialect.DatabaseDialect;
+import com.onevour.core.oniv.tenant.MoveTlsException;
 import com.onevour.core.vault.database.DbCredential;
 import lombok.extern.slf4j.Slf4j;
 
@@ -14,6 +15,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Optional;
 import java.util.Properties;
 
 /**
@@ -43,11 +45,20 @@ public class TenantDatabaseCreator {
 
     /** @return true bila database baru dibuat, false bila sudah ada */
     public boolean ensure(DatabasePlacement placement) {
+        return ensure(placement, false);
+    }
+
+    /**
+     * @param verifiedTls true = pindah DB tls_required (2.6.1): koneksi provisioner memakai TLS terverifikasi, gagal TLS
+     *                    = {@link MoveTlsException} tanpa dicoba plaintext
+     * @return true bila database baru dibuat, false bila sudah ada
+     */
+    public boolean ensure(DatabasePlacement placement, boolean verifiedTls) {
         Node node = catalog.learn(placement);
         DatabaseDialect dialect = node.getEngine().getDialect();
         String runtimeUser = catalog.runtime(node.getKey()).getUsername();
         DbCredential provisioner = catalog.provisioner(node.getKey());
-        try (Connection connection = connector.open(node.serverUrl(), provisioner)) {
+        try (Connection connection = connector.open(serverUrl(node, verifiedTls), provisioner)) {
             if (exists(connection, dialect, placement.getName())) {
                 log.info("database tenant {} sudah ada", placement.poolKey());
                 return false;
@@ -60,18 +71,35 @@ public class TenantDatabaseCreator {
             log.info("database tenant {} dibuat di {}", placement.poolKey(), node);
             return true;
         } catch (SQLException e) {
-            throw new TenantDatabaseException(503, "database " + placement.poolKey() + " tidak bisa dibuat: " + e.getMessage(), e);
+            throw failure(e, verifiedTls, placement, "dibuat");
         }
     }
 
     /** database tenant masih ada di node */
     public boolean exists(DatabasePlacement placement) {
+        return exists(placement, false);
+    }
+
+    /** {@link #exists(DatabasePlacement)}; verifiedTls seperti {@link #ensure(DatabasePlacement, boolean)} */
+    public boolean exists(DatabasePlacement placement, boolean verifiedTls) {
         Node node = catalog.learn(placement);
-        try (Connection connection = connector.open(node.serverUrl(), catalog.provisioner(node.getKey()))) {
+        try (Connection connection = connector.open(serverUrl(node, verifiedTls), catalog.provisioner(node.getKey()))) {
             return exists(connection, node.getEngine().getDialect(), placement.getName());
         } catch (SQLException e) {
-            throw new TenantDatabaseException(503, "database " + placement.poolKey() + " tidak bisa dicek: " + e.getMessage(), e);
+            throw failure(e, verifiedTls, placement, "dicek");
         }
+    }
+
+    private String serverUrl(Node node, boolean verifiedTls) {
+        return verifiedTls ? node.verifiedServerUrl(catalog.getTls()) : node.serverUrl();
+    }
+
+    private static TenantDatabaseException failure(SQLException e, boolean verifiedTls, DatabasePlacement placement, String action) {
+        if (verifiedTls) {
+            Optional<MoveTlsException> tls = MoveTlsException.classify(e, placement.poolKey());
+            if (tls.isPresent()) return tls.get();
+        }
+        return new TenantDatabaseException(503, "database " + placement.poolKey() + " tidak bisa " + action + ": " + e.getMessage(), e);
     }
 
     /**
