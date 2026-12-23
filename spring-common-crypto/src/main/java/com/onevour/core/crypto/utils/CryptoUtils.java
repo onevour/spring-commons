@@ -50,11 +50,6 @@ public class CryptoUtils {
             if ((i > 0) && (i % length == 0)) {
                 //execute the operation
                 scrambled = cipher.doFinal(buffer);
-                if (mode == 2) {
-//                    log.debug("scramble start mode {}", Cipher.ENCRYPT_MODE);
-//                    log.debug("scramble {}", new String(scrambled));
-//                    log.debug("scramble end");
-                }
                 // add the result to our total result.
                 toReturn = append(toReturn, scrambled);
                 // here we calculate the length of the next buffer required
@@ -74,11 +69,6 @@ public class CryptoUtils {
         // this step is needed if we had a trailing buffer. should only happen when encrypting.
         // example: we encrypt 110 bytes. 100 bytes per run means we "forgot" the last 10 bytes. they are in the buffer array
         scrambled = cipher.doFinal(buffer);
-        if (mode == 2) {
-//            log.debug("scramble end mode {}", Cipher.ENCRYPT_MODE);
-//            log.debug("scramble end {}", new String(scrambled));
-//            log.debug("scramble end last");
-        }
         // final step before we can return the modified data.
         toReturn = append(toReturn, scrambled);
 

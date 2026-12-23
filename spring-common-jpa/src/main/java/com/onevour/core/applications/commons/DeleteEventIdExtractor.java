@@ -82,7 +82,6 @@ public class DeleteEventIdExtractor {
                     col = "`" + col + "`";
                 }
                 pk.put(col, value);
-                // pk.put("original_pk_" + col.toLowerCase(), value);
             } catch (Exception ignored) {
             }
         }

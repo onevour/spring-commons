@@ -21,7 +21,6 @@ public class UpdateEventIdExtractor {
         if (!aep.getIdentifierType().isComponentType()) {
             String col = aep.getIdentifierColumnNames()[0];
             pk.put(col.toLowerCase(), idObj);
-//            pk.put("original_pk_" + col.toLowerCase(), idObj);
             return pk;
         }
 
@@ -76,7 +75,6 @@ public class UpdateEventIdExtractor {
                 String col = (cols != null && cols.length > 0) ? cols[0] : f.getName();
 
                 pk.put(col.toLowerCase(), value);
-//                pk.put("original_pk_" + col.toLowerCase(), value);
             } catch (Exception ignored) {
             }
         }
@@ -96,7 +94,6 @@ public class UpdateEventIdExtractor {
                 String[] cols = aep.getPropertyColumnNames(f.getName());
                 String col = (cols != null && cols.length > 0) ? cols[0] : f.getName();
                 pk.put(col.toLowerCase(), value);
-//                pk.put("original_pk_" + col.toLowerCase(), value);
             } catch (Exception ignored) {
             }
         }
