@@ -6,6 +6,18 @@ import java.util.List;
 /** PostgreSQL (ERP, HR): database tenant dimiliki user runtime aplikasi, tertutup untuk PUBLIC. */
 public class PostgresDialect implements DatabaseDialect {
 
+    /** statement_timeout dalam milidetik untuk sesi ini (SET di luar transaksi supaya tidak ikut rollback) */
+    @Override
+    public List<String> statementTimeout(java.time.Duration timeout) {
+        return java.util.Collections.singletonList("SET statement_timeout = " + Math.max(1, timeout.toMillis()));
+    }
+
+    @Override
+    public List<String> resetStatementTimeout() {
+        return java.util.Collections.singletonList("SET statement_timeout TO DEFAULT");
+    }
+
+
     @Override
     public String driverClassName() {
         return "org.postgresql.Driver";

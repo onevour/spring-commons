@@ -265,22 +265,87 @@ public class ProvisioningController {
         return exports().status(id, exportId);
     }
 
-    /** isi ZIP ekspor READY (dialirkan oniv-account ke pelanggan lewat tautan rahasia) */
-    @GetMapping(value = "/tenants/{id}/exports/{exportId}/file", produces = "application/zip")
-    public ResponseEntity<StreamingResponseBody> exportFile(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
-                                                            @PathVariable("id") String id, @PathVariable("exportId") String exportId)
+    /**
+     * isi part ZIP ekspor READY (dialirkan oniv-account ke pelanggan lewat tautan rahasia). Sinkron (bukan async) supaya
+     * file besar tidak terputus oleh batas waktu async; mendukung HTTP Range (unduhan dilanjutkan) bila ukuran file
+     * diketahui storage.
+     */
+    @GetMapping(value = "/tenants/{id}/exports/{exportId}/file")
+    public ResponseEntity<org.springframework.core.io.Resource> exportFile(
+            @RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key, @PathVariable("id") String id,
+            @PathVariable("exportId") String exportId, @org.springframework.web.bind.annotation.RequestParam(value = "part", defaultValue = "1") int part)
             throws IOException {
         guard.check(key);
-        InputStream in = exports().open(id, exportId);
-        StreamingResponseBody body = out -> {
-            try (InputStream source = in) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = source.read(buffer)) >= 0) out.write(buffer, 0, read);
-            }
-        };
+        TenantExportService service = exports();
+        String storageKey = service.partKey(id, exportId, part);
+        com.onevour.core.oniv.tenant.export.TenantExportStorage storage = service.storage();
+        long size = storage.size(storageKey);
+        String filename = id + "-" + exportId + (part == 1 ? "" : "-" + part) + ".zip";
+        org.springframework.core.io.Resource body = size >= 0 ? new ExportPartResource(storage, storageKey, size, filename)
+                : new org.springframework.core.io.InputStreamResource(storage.open(storageKey));
         return ResponseEntity.ok().contentType(MediaType.parseMediaType("application/zip"))
-                .header("Content-Disposition", "attachment; filename=\"" + id + "-" + exportId + ".zip\"").body(body);
+                .header("Accept-Ranges", size >= 0 ? "bytes" : "none")
+                .header("Content-Disposition", "attachment; filename=\"" + filename + "\"").body(body);
+    }
+
+    /**
+     * tautan langsung part ZIP di bucket ekspor (presigned, berlaku {@code ttl_seconds}, paling lama 1 jam). Storage tanpa
+     * tautan langsung (folder lokal) = 404 NOT_IMPLEMENTED: oniv mengalirkan lewat {@code .../file}.
+     */
+    @GetMapping("/tenants/{id}/exports/{exportId}/link")
+    public Map<String, Object> exportLink(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                          @PathVariable("id") String id, @PathVariable("exportId") String exportId,
+                                          @org.springframework.web.bind.annotation.RequestParam(value = "part", defaultValue = "1") int part,
+                                          @org.springframework.web.bind.annotation.RequestParam(value = "ttl_seconds", defaultValue = "300") long ttlSeconds,
+                                          @org.springframework.web.bind.annotation.RequestParam(value = "filename", required = false) String filename) {
+        guard.check(key);
+        java.time.Duration ttl = java.time.Duration.ofSeconds(Math.max(30, Math.min(ttlSeconds, 3600)));
+        String name = filename == null || !filename.matches("[A-Za-z0-9._-]{1,120}") ? id + "-" + exportId + "-" + part + ".zip" : filename;
+        java.net.URI url = exports().link(id, exportId, part, ttl, name).orElseThrow(() -> new NotSupportedException("export link"));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("url", url.toString());
+        body.put("expires_in", ttl.getSeconds());
+        return body;
+    }
+
+    /** part ZIP dengan ukuran diketahui: Spring MVC melayani Range (206) dari resource ini */
+    static final class ExportPartResource extends org.springframework.core.io.AbstractResource {
+        private final com.onevour.core.oniv.tenant.export.TenantExportStorage storage;
+        private final String key;
+        private final long size;
+        private final String filename;
+
+        ExportPartResource(com.onevour.core.oniv.tenant.export.TenantExportStorage storage, String key, long size, String filename) {
+            this.storage = storage;
+            this.key = key;
+            this.size = size;
+            this.filename = filename;
+        }
+
+        @Override
+        public InputStream getInputStream() throws IOException {
+            return storage.open(key);
+        }
+
+        @Override
+        public long contentLength() {
+            return size;
+        }
+
+        @Override
+        public String getFilename() {
+            return filename;
+        }
+
+        @Override
+        public boolean exists() {
+            return true;
+        }
+
+        @Override
+        public String getDescription() {
+            return "ekspor " + key;
+        }
     }
 
     @DeleteMapping("/tenants/{id}/exports/{exportId}")

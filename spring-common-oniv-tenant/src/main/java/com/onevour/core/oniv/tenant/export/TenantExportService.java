@@ -65,6 +65,9 @@ public class TenantExportService {
     /** ruang kosong minimum yang disisakan di storage lokal setelah ekspor */
     static final long SPACE_RESERVE = 512L * 1024 * 1024;
 
+    /** batas waktu satu ekspor; lewat = EXPORT_TIMEOUT supaya antrean tenant lain jalan */
+    private Duration maxDuration = Duration.ofHours(3);
+
     public TenantExportService(TenantRouting routing, TenantSeeder seeder, TenantExporter exporter, ExportStore store,
                                ExecutorService executor, TenantFileStore files, Clock clock) {
         this.routing = Objects.requireNonNull(routing, "routing");
@@ -79,6 +82,10 @@ public class TenantExportService {
 
     public void setSizes(TenantSizeService sizes) {
         this.sizes = sizes;
+    }
+
+    public void setMaxDuration(Duration maxDuration) {
+        this.maxDuration = Objects.requireNonNull(maxDuration, "maxDuration");
     }
 
     /** pompa antrean berkala (ekspor yang tertinggal setelah restart / instance mati) */
@@ -106,7 +113,10 @@ public class TenantExportService {
         if (existing.isPresent() && !tenant.getTenantKey().equals(existing.get().getTenantKey())) {
             throw new TenantDatabaseException(409, "EXPORT_MISMATCH: ekspor " + exportId + " milik tenant lain");
         }
-        store.enqueue(exportId, tenant.getTenantKey(), tenant.getTenant().getOnivTenantId(), clock.millis());
+        Long maxBytes = request.getMaxBytes() == null || request.getMaxBytes() < 0 ? null : request.getMaxBytes();
+        Long partBytes = request.getPartBytes() == null || request.getPartBytes() < 0 ? null : request.getPartBytes();
+        Long estimate = existing.isPresent() ? existing.get().getEstimateBytes() : estimate(tenant.getTenantKey());
+        store.enqueue(exportId, tenant.getTenantKey(), tenant.getTenant().getOnivTenantId(), clock.millis(), maxBytes, partBytes, estimate);
         pump();
         return store.find(exportId).map(ExportStore.Export::result)
                 .orElseThrow(() -> new IllegalStateException("ekspor " + exportId + " hilang"));
@@ -116,22 +126,45 @@ public class TenantExportService {
         return own(tenantKey, exportId).result();
     }
 
-    /** isi ZIP ekspor READY; pemanggil menutup stream */
+    /** isi ZIP ekspor READY (part pertama); pemanggil menutup stream */
     public InputStream open(String tenantKey, String exportId) throws IOException {
+        return exporter().getStorage().open(partKey(tenantKey, exportId, 1));
+    }
+
+    /** tempat file ekspor (untuk unduhan) */
+    public TenantExportStorage storage() {
+        return exporter().getStorage();
+    }
+
+    /** key part ke-n ekspor READY; 404 bila part di luar 1..parts */
+    public String partKey(String tenantKey, String exportId, int part) {
         ExportStore.Export export = own(tenantKey, exportId);
         if (!ProvisionExportResult.READY.equals(export.getStatus())) {
             throw new TenantDatabaseException(409, "EXPORT_NOT_READY: ekspor " + exportId + " " + export.getStatus());
         }
-        return exporter().getStorage().open(export.getStorageKey());
+        if (part < 1 || part > export.getParts()) {
+            throw new TenantDatabaseException(404, "ekspor " + exportId + " tidak punya part " + part + " (ada " + export.getParts() + ")");
+        }
+        return part == 1 && export.getStorageKey() != null ? export.getStorageKey() : exporter().part(export.getTenantKey(), exportId, part);
     }
 
-    /** hapus file + catatan ekspor; yang sudah tidak ada = selesai */
+    /**
+     * tautan langsung ke part di storage (bucket) yang berlaku {@code ttl}; kosong = storage tidak mendukung (lokal),
+     * pemanggil mengalirkan lewat {@link #partKey} + storage.
+     */
+    public Optional<java.net.URI> link(String tenantKey, String exportId, int part, Duration ttl, String filename) {
+        return exporter().getStorage().presign(partKey(tenantKey, exportId, part), ttl, filename);
+    }
+
+    /** hapus semua part + catatan ekspor; yang sudah tidak ada = selesai */
     public void delete(String tenantKey, String exportId) throws IOException {
         Optional<ExportStore.Export> export = store.find(exportId).filter(e -> sameTenant(tenantKey, e));
         if (!export.isPresent()) return;
-        exporter().getStorage().deleteAll(exporter().key(export.get().getTenantKey(), exportId));
+        // ** ekspor gagal / lama tidak menyimpan jumlah part: hapus sampai part yang tidak ada
+        int parts = Math.max(export.get().getParts(), 1);
+        for (String key : exporter().parts(export.get().getTenantKey(), exportId, parts)) exporter().getStorage().deleteAll(key);
         store.delete(exportId);
-        log.info("ekspor tenant {} dihapus ({})", export.get().getTenantKey(), exportId);
+        log.info("ekspor tenant {} dihapus ({}, {} part)", export.get().getTenantKey(), exportId, parts);
     }
 
     /** hapus semua ekspor tenant (purge: tidak ada salinan data pelanggan setelah purge) */
@@ -150,27 +183,36 @@ public class TenantExportService {
         log.info("ekspor tenant {} dimulai ({})", export.getTenantKey(), export.getExportId());
         executor.submit(() -> {
             try {
-                run(export.getTenantKey(), export.getExportId());
+                run(export);
             } finally {
                 pump();
             }
         });
     }
 
-    private void run(String key, String exportId) {
+    private void run(ExportStore.Export export) {
+        String key = export.getTenantKey();
+        String exportId = export.getExportId();
+        long deadline = clock.millis() + maxDuration.toMillis();
         try {
             RoutedTenant tenant = routing.evict(key).filter(t -> key.equals(t.getTenantKey()))
                     .orElseThrow(() -> new IllegalStateException("tenant " + key + " tidak terdaftar di registry"));
             ExportExclusions excluded = seeder.exportExcluded();
             if (excluded == null) throw new NotSupportedException("export");
             Runnable heartbeat = () -> {
-                if (!store.heartbeat(exportId, runner, clock.millis())) throw new IllegalStateException("ekspor " + exportId + " diambil pelari lain");
+                long now = clock.millis();
+                if (now > deadline) throw new ExportTimeoutException(maxDuration);
+                if (!store.heartbeat(exportId, runner, now)) throw new IllegalStateException("ekspor " + exportId + " diambil pelari lain");
             };
-            checkSize(key);
+            long maxBytes = export.getMaxBytes() != null ? export.getMaxBytes() : exporter.getMaxBytes();
+            long partBytes = export.getPartBytes() != null ? export.getPartBytes() : exporter.getPartBytes();
+            Long estimate = checkSize(key, maxBytes);
             heartbeat.run();
             DataSource dataSource = routing.dataSource(tenant);
             Consumer<Consumer<TenantFile>> list = files == null ? null : sink -> TenantContext.run(key, () -> seeder.purgeFiles(dataSource, tenant, sink));
-            TenantExporter.Result result = TenantContext.call(key, () -> exporter.export(dataSource, tenant, exportId, excluded, list, files, heartbeat));
+            ExportOptions options = new ExportOptions(maxBytes, partBytes, estimate);
+            TenantExporter.Result result = TenantContext.call(key, () -> exporter.export(dataSource, tenant, exportId, excluded, list, files,
+                    heartbeat, options));
             store.ready(exportId, result.getKey(), result, clock.millis());
         } catch (RuntimeException e) {
             log.warn("ekspor tenant {} gagal ({}): {}", key, exportId, e.getMessage(), e);
@@ -178,26 +220,32 @@ public class TenantExportService {
         }
     }
 
-    /**
-     * perkiraan ukuran tenant di atas batas = {@link ExportTooLargeException}; storage lokal tanpa ruang untuk perkiraan
-     * itu (+ cadangan) = EXPORT_NO_SPACE. Ukuran tidak bisa diukur = lanjut (batas tetap dijaga saat menulis).
-     */
-    private void checkSize(String key) {
-        if (sizes == null) return;
-        long estimate;
+    /** perkiraan ukuran data tenant; null = tidak ada {@link TenantSizeService} atau tidak terbaca */
+    private Long estimate(String key) {
+        if (sizes == null) return null;
         try {
-            estimate = sizes.size(key).getBytes();
+            return sizes.size(key).getBytes();
         } catch (RuntimeException e) {
             log.warn("ekspor tenant {}: ukuran tidak terbaca, batas dijaga saat menulis: {}", key, e.getMessage());
-            return;
+            return null;
         }
-        long max = exporter.getMaxBytes();
+    }
+
+    /**
+     * perkiraan ukuran tenant di atas batas = {@link ExportTooLargeException}; storage lokal tanpa ruang untuk perkiraan
+     * itu (+ cadangan) = {@link ExportNoSpaceException}. Ukuran tidak bisa diukur = lanjut (batas tetap dijaga saat
+     * menulis). Hasil = perkiraan (untuk pilihan konsistensi).
+     */
+    private Long checkSize(String key, long max) {
+        Long estimate = estimate(key);
+        if (estimate == null) return null;
         if (max > 0 && estimate > max) throw new ExportTooLargeException(max, estimate);
         long usable = exporter.getStorage().usableBytes();
         if (usable >= 0 && usable < estimate + SPACE_RESERVE) {
-            throw new IllegalStateException("EXPORT_NO_SPACE: ruang kosong tempat ekspor " + ExportTooLargeException.gb(usable)
-                    + ", perkiraan ekspor " + ExportTooLargeException.gb(estimate));
+            throw new ExportNoSpaceException("ruang kosong tempat ekspor " + ExportTooLargeException.gb(usable) + ", perkiraan ekspor "
+                    + ExportTooLargeException.gb(estimate));
         }
+        return estimate;
     }
 
     private TenantExporter exporter() {

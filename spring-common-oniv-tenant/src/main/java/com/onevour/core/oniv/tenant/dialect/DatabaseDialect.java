@@ -68,6 +68,19 @@ public interface DatabaseDialect {
     }
 
     /**
+     * batas waktu satu statement di sesi koneksi ini (ekspor: query macet tidak menahan transaksi tanpa batas);
+     * dijalankan saat autocommit (bukan di dalam transaksi). Kosong = engine tidak mendukung.
+     */
+    default List<String> statementTimeout(java.time.Duration timeout) {
+        return java.util.Collections.emptyList();
+    }
+
+    /** kembalikan batas waktu statement ke nilai baku server sebelum koneksi kembali ke pool */
+    default List<String> resetStatementTimeout() {
+        return java.util.Collections.emptyList();
+    }
+
+    /**
      * true bila tabel punya trigger buatan aplikasi yang harus dimatikan selama baris disalin (trigger bisa mengubah /
      * menggandakan baris salinan)
      */

@@ -64,7 +64,7 @@ class ExportSnapshotIT {
             };
             Engine engine = postgres ? Engine.POSTGRESQL : Engine.MARIADB;
             TenantExporter exporter = new TenantExporter(engine.getDialect(), mover, new LocalExportStorage(folder), "ERP",
-                    Clock.systemUTC(), 0, true);
+                    Clock.systemUTC(), 0, ExportConsistency.SNAPSHOT);
 
             // Act
             TenantExporter.Result result = exporter.export(source, TenantExporterTest.tenant("7"), "exp-it-000001", ExportExclusions.none(),
@@ -80,6 +80,122 @@ class ExportSnapshotIT {
             assertThat(zip.get("tables/001-" + a + ".csv")).doesNotContain("lain");
             assertThat(zip.get("manifest.json")).contains("\"consistency\" : \"SNAPSHOT\"");
             assertThat(result.getRows()).isEqualTo(4);
+        }
+    }
+
+    @Test
+    void shouldReadEachTableInItsOwnSnapshotForLargeTenantsOnSharedDatabase() throws Exception {
+        String url = System.getenv("EXPORT_IT_URL");
+        assumeTrue(url != null && !url.isEmpty(), "EXPORT_IT_URL tidak diisi");
+        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 8).toLowerCase(Locale.ROOT);
+        String a = "exp_ta_" + suffix;
+        String b = "exp_tb_" + suffix;
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(url);
+        config.setMaximumPoolSize(3);
+        try (HikariDataSource source = new HikariDataSource(config)) {
+            // Arrange: tenant besar (perkiraan 1 GB) di database bersama: AUTO = TABLE; tenant menulis tabel kedua setelah tabel pertama
+            execute(source,
+                    "CREATE TABLE " + a + " (id bigint primary key, company_id bigint not null, v varchar(40))",
+                    "CREATE TABLE " + b + " (id bigint primary key, company_id bigint not null, v varchar(40))",
+                    "INSERT INTO " + a + " VALUES (1, 7, 'a1')",
+                    "INSERT INTO " + b + " VALUES (1, 7, 'b1')");
+            TenantDataMover mover = new TenantDataMover() {
+                @Override
+                public List<TenantTable> tables(Connection connection, RoutedTenant tenant, MovePurpose purpose) {
+                    return Arrays.asList(TenantTable.rows(a, "company_id = ?", 7L), TenantTable.rows(b, "company_id = ?", 7L));
+                }
+            };
+            AtomicBoolean written = new AtomicBoolean();
+            Runnable heartbeat = () -> {
+                if (written.compareAndSet(false, true)) execute(source, "INSERT INTO " + b + " VALUES (2, 7, 'baru')");
+            };
+            TenantExporter exporter = new TenantExporter(Engine.POSTGRESQL.getDialect(), mover, new LocalExportStorage(folder), "ERP",
+                    Clock.systemUTC(), 0, ExportConsistency.AUTO);
+            assumeTrue(url.startsWith("jdbc:postgresql:"), "uji ini untuk PostgreSQL");
+
+            // Act
+            TenantExporter.Result result = exporter.export(source, TenantExporterTest.tenant("7"), "exp-it-000002", ExportExclusions.none(),
+                    null, null, heartbeat, new ExportOptions(0, 0, 1024L * 1024 * 1024));
+
+            // Assert: tabel kedua dibaca di snapshot baru (baris baru ikut); manifest menyebut TABLE per tabel
+            Map<String, String> zip;
+            try (InputStream in = new LocalExportStorage(folder).open(result.getKey())) {
+                zip = TenantExporterTest.unzip(in.readAllBytes());
+            }
+            assertThat(zip.get("tables/002-" + b + ".csv")).contains("b1").contains("baru");
+            assertThat(zip.get("manifest.json")).contains("\"consistency\" : \"TABLE\"").doesNotContain("\"consistency\" : \"SNAPSHOT\"");
+        }
+    }
+
+    @Test
+    void shouldEndSnapshotThatOutlivesLimitAndContinuePerChunk() throws Exception {
+        String url = System.getenv("EXPORT_IT_URL");
+        assumeTrue(url != null && url.startsWith("jdbc:postgresql:"), "EXPORT_IT_URL PostgreSQL tidak diisi");
+        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 8).toLowerCase(Locale.ROOT);
+        String a = "exp_sa_" + suffix;
+        String b = "exp_sb_" + suffix;
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(url);
+        config.setMaximumPoolSize(1);
+        try (HikariDataSource source = new HikariDataSource(config)) {
+            // Arrange: SNAPSHOT dengan batas 5 menit; jam maju 10 menit di chunk tabel pertama
+            execute(source,
+                    "CREATE TABLE " + a + " (id bigint primary key, company_id bigint not null)",
+                    "CREATE TABLE " + b + " (id bigint primary key, company_id bigint not null)",
+                    "INSERT INTO " + a + " VALUES (1, 7)", "INSERT INTO " + b + " VALUES (1, 7)");
+            String[] timeoutDuring = new String[1];
+            TenantDataMover mover = new TenantDataMover() {
+                @Override
+                public List<TenantTable> tables(Connection connection, RoutedTenant tenant, MovePurpose purpose) {
+                    try (Statement s = connection.createStatement(); java.sql.ResultSet r = s.executeQuery("SHOW statement_timeout")) {
+                        r.next();
+                        timeoutDuring[0] = r.getString(1);
+                    } catch (java.sql.SQLException e) {
+                        throw new IllegalStateException(e);
+                    }
+                    return Arrays.asList(TenantTable.rows(a, "company_id = ?", 7L), TenantTable.rows(b, "company_id = ?", 7L));
+                }
+            };
+            java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+            Clock clock = new Clock() {
+                @Override
+                public java.time.ZoneId getZone() {
+                    return java.time.ZoneOffset.UTC;
+                }
+
+                @Override
+                public Clock withZone(java.time.ZoneId zone) {
+                    return this;
+                }
+
+                @Override
+                public java.time.Instant instant() {
+                    return java.time.Instant.ofEpochMilli(now.get());
+                }
+            };
+            Runnable heartbeat = () -> now.addAndGet(java.time.Duration.ofMinutes(10).toMillis());
+            TenantExporter exporter = new TenantExporter(Engine.POSTGRESQL.getDialect(), mover, new LocalExportStorage(folder), "ERP",
+                    clock, 0, ExportConsistency.SNAPSHOT);
+
+            // Act
+            TenantExporter.Result result = exporter.export(source, TenantExporterTest.tenant("7"), "exp-it-000003", ExportExclusions.none(),
+                    null, null, heartbeat);
+
+            // Assert: snapshot ekspor diakhiri setelah tabel pertama, tabel kedua dengan snapshot sendiri; statement_timeout aktif
+            // selama ekspor dan kembali baku sesudahnya
+            Map<String, String> zip;
+            try (InputStream in = new LocalExportStorage(folder).open(result.getKey())) {
+                zip = TenantExporterTest.unzip(in.readAllBytes());
+            }
+            assertThat(zip.get("manifest.json")).contains("melewati 5 menit").contains("\"consistency\" : \"TABLE\"");
+            assertThat(timeoutDuring[0]).isEqualTo("10min");
+            try (Connection c = source.getConnection(); Statement s = c.createStatement();
+                 java.sql.ResultSet r = s.executeQuery("SHOW statement_timeout")) {
+                r.next();
+                assertThat(r.getString(1)).isEqualTo("0");
+                assertThat(c.isReadOnly()).isFalse();
+            }
         }
     }
 

@@ -26,4 +26,14 @@ public class ProvisionExportResult {
     private String error;
     private Long startedAt;
     private Long finishedAt;
+    /** READY: jumlah part ZIP (GET .../file?part=n, n = 1..parts); null dari aplikasi lama = 1 */
+    private Integer parts;
+    /** FAILED: false = jangan dicoba lagi otomatis (terlalu besar, disk penuh, melewati batas waktu) */
+    private Boolean retryable;
+
+    /** error yang tidak sembuh dengan mencoba lagi otomatis */
+    public static boolean retryable(String error) {
+        if (error == null) return true;
+        return !(error.startsWith("EXPORT_TOO_LARGE") || error.startsWith("EXPORT_NO_SPACE") || error.startsWith("EXPORT_TIMEOUT"));
+    }
 }

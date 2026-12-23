@@ -87,6 +87,17 @@ public class MariaDbDialect implements DatabaseDialect {
         return Collections.singletonList("SET FOREIGN_KEY_CHECKS = 1");
     }
 
+    /** MariaDB: max_statement_time dalam detik (pecahan boleh) */
+    @Override
+    public List<String> statementTimeout(java.time.Duration timeout) {
+        return Collections.singletonList("SET SESSION max_statement_time = " + Math.max(1, timeout.getSeconds()));
+    }
+
+    @Override
+    public List<String> resetStatementTimeout() {
+        return Collections.singletonList("SET SESSION max_statement_time = DEFAULT");
+    }
+
     @Override
     public String deleteBatch(String quotedTable, String where) {
         String filter = where == null ? "" : " WHERE " + where;

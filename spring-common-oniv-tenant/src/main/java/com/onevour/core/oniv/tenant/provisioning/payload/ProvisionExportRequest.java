@@ -13,4 +13,8 @@ public class ProvisionExportRequest {
     private String exportId;
     /** tenant_id oniv (ULID) pemilik tenant ini di registry, sebagai pengaman */
     private String onivTenantId;
+    /** batas total ekspor (byte) dari paket di oniv; null = baku aplikasi (onevour.tenant.export.max-bytes), 0 = tanpa batas */
+    private Long maxBytes;
+    /** ukuran satu part ZIP (byte) dari paket di oniv; null = baku aplikasi (onevour.tenant.export.part-bytes) */
+    private Long partBytes;
 }

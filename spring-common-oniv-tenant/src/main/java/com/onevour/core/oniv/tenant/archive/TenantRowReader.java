@@ -28,21 +28,33 @@ public final class TenantRowReader {
 
     private final TenantDataMover mover;
 
-    /** false = semua chunk dalam transaksi pemanggil (ekspor dengan snapshot konsisten); pemanggil yang commit */
-    private final boolean commitEachChunk;
+    /** dipanggil setelah tiap chunk (dan setelah query metadata): commit, atau biarkan transaksi snapshot pemanggil */
+    private final ChunkEnd chunkEnd;
+
+    /** akhir satu chunk baca */
+    @FunctionalInterface
+    public interface ChunkEnd {
+        void end(Connection connection) throws SQLException;
+    }
 
     public TenantRowReader(DatabaseDialect dialect, TenantDataMover mover) {
         this(dialect, mover, true);
     }
 
+    /** commitEachChunk false = semua chunk dalam transaksi pemanggil (snapshot); pemanggil yang commit */
     public TenantRowReader(DatabaseDialect dialect, TenantDataMover mover, boolean commitEachChunk) {
+        this(dialect, mover, commitEachChunk ? Connection::commit : connection -> {
+        });
+    }
+
+    public TenantRowReader(DatabaseDialect dialect, TenantDataMover mover, ChunkEnd chunkEnd) {
         this.dialect = dialect;
         this.mover = mover;
-        this.commitEachChunk = commitEachChunk;
+        this.chunkEnd = chunkEnd;
     }
 
     private void commit(Connection connection) throws SQLException {
-        if (commitEachChunk) connection.commit();
+        chunkEnd.end(connection);
     }
 
     /** semua baris tenant di tabel; heartbeat tiap chunk. Hasil = jumlah baris dibaca */
@@ -50,7 +62,7 @@ public final class TenantRowReader {
         mover.prepare(connection);
         List<String> pk = primaryKey(connection, table.getName());
         commit(connection);
-        return pk.isEmpty() ? scan(connection, table, rows) : keyset(connection, table, pk, rows, heartbeat);
+        return pk.isEmpty() ? scan(connection, table, rows, heartbeat) : keyset(connection, table, pk, rows, heartbeat);
     }
 
     public long count(Connection connection, TenantTable table) throws SQLException {
@@ -60,10 +72,18 @@ public final class TenantRowReader {
         return rows[0];
     }
 
-    private long scan(Connection connection, TenantTable table, TenantCursor.RowHandler rows) throws SQLException {
+    /**
+     * tabel tanpa primary key: satu cursor (tidak bisa dipotong keyset); heartbeat tetap tiap {@value #CHUNK} baris
+     * supaya pelari lain tidak menganggap ekspor / arsip ini mati di tabel besar.
+     */
+    private long scan(Connection connection, TenantTable table, TenantCursor.RowHandler rows, Runnable heartbeat) throws SQLException {
         mover.prepare(connection);
         String sql = "SELECT * FROM " + dialect.quote(table.getName()) + where(table, null);
-        long count = TenantCursor.forEach(connection, sql, table.getParams(), rows);
+        long[] seen = {0};
+        long count = TenantCursor.forEach(connection, sql, table.getParams(), row -> {
+            rows.row(row);
+            if (++seen[0] % CHUNK == 0) heartbeat.run();
+        });
         commit(connection);
         return count;
     }

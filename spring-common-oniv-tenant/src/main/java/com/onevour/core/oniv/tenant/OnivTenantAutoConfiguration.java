@@ -53,6 +53,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.AutoConfigureBefore;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -262,12 +263,40 @@ public class OnivTenantAutoConfiguration {
     }
 
     /**
-     * ekspor data tenant untuk pelanggan (2.7.0). Tempat file, berurutan: bean {@link TenantExportStorage} aplikasi
-     * (bucket ekspor), folder onevour.tenant.export.local-dir (volume yang di-mount), bean {@link TenantArchiveStorage}
-     * aplikasi (bucket arsip, key di bawah exports/), folder onevour.tenant.archive.local-dir. Tidak ada satu pun = ekspor
-     * 404 NOT_IMPLEMENTED (tidak pernah di folder sementara sistem: hilang saat container diganti). Batas ukuran
-     * onevour.tenant.export.max-bytes (baku 2 GB, 0 = tanpa batas); snapshot konsisten onevour.tenant.export.snapshot
-     * (baku true). Mati dengan onevour.tenant.export.enabled=false.
+     * bucket S3 privat khusus ekspor (2.8.0): onevour.tenant.export.s3.bucket + endpoint, region (baku us-east-1),
+     * access-key, secret-key (dari Vault / Consul aplikasi, bukan di file). Tidak pernah memakai bucket aplikasi lain
+     * secara otomatis. Bucket diperiksa privat saat start ({@link com.onevour.core.oniv.tenant.export.S3ExportStorage#verify});
+     * publik / tidak bisa dipastikan = tidak dipakai (log ERROR), ekspor memakai tempat berikutnya.
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {"software.amazon.awssdk.services.s3.S3Client", "software.amazon.awssdk.services.s3.presigner.S3Presigner"})
+    @ConditionalOnProperty(prefix = "onevour.tenant.export.s3", name = "bucket")
+    public static class ExportBucket {
+
+        @Bean(destroyMethod = "close")
+        public com.onevour.core.oniv.tenant.export.S3ExportStorage tenantExportBucket(Environment environment) {
+            String bucket = environment.getRequiredProperty("onevour.tenant.export.s3.bucket").trim();
+            String endpoint = environment.getProperty("onevour.tenant.export.s3.endpoint", "").trim();
+            String region = environment.getProperty("onevour.tenant.export.s3.region", "us-east-1").trim();
+            String accessKey = environment.getProperty("onevour.tenant.export.s3.access-key", "");
+            String secretKey = environment.getProperty("onevour.tenant.export.s3.secret-key", "");
+            com.onevour.core.oniv.tenant.export.S3ExportStorage storage = com.onevour.core.oniv.tenant.export.S3ExportStorage.build(bucket,
+                    endpoint.isEmpty() ? null : java.net.URI.create(endpoint), region, accessKey, secretKey);
+            storage.verify();
+            return storage;
+        }
+    }
+
+    /**
+     * ekspor data tenant untuk pelanggan (2.7.0). Tempat file, berurutan: bean {@link TenantExportStorage} yang
+     * {@link TenantExportStorage#usable() bisa dipakai} (bucket ekspor privat), folder onevour.tenant.export.local-dir
+     * (volume yang di-mount), bean {@link TenantArchiveStorage} aplikasi (bucket arsip, key di bawah exports/), folder
+     * onevour.tenant.archive.local-dir. Tidak ada satu pun = ekspor 404 NOT_IMPLEMENTED (tidak pernah di folder sementara
+     * sistem: hilang saat container diganti). Batas: onevour.tenant.export.max-bytes (baku 2 GB, 0 = tanpa batas, oniv
+     * boleh mengirim batas per paket), part-bytes (baku 1 GB per ZIP), max-duration (baku 3 jam), queue-max-delay (baku
+     * 1 jam). Konsistensi onevour.tenant.export.consistency AUTO / SNAPSHOT / TABLE / CHUNK (snapshot=false lama = CHUNK),
+     * snapshot-max-bytes (256 MB), snapshot-max-duration (5 menit), statement-timeout (10 menit). Mati dengan
+     * onevour.tenant.export.enabled=false.
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnWebApplication
@@ -276,8 +305,10 @@ public class OnivTenantAutoConfiguration {
     public static class Export {
 
         @Bean
-        public ExportStore tenantExportStore(HikariDataSource mainDataSource) {
-            return new ExportStore(mainDataSource);
+        public ExportStore tenantExportStore(HikariDataSource mainDataSource, Environment environment) {
+            ExportStore store = new ExportStore(mainDataSource);
+            store.setMaxDelay(environment.getProperty("onevour.tenant.export.queue-max-delay", java.time.Duration.class, java.time.Duration.ofHours(1)));
+            return store;
         }
 
         @Bean(destroyMethod = "shutdownNow")
@@ -317,12 +348,26 @@ public class OnivTenantAutoConfiguration {
             String application = environment.getProperty("onevour.registry.application", "app");
             long maxBytes = environment.getProperty("onevour.tenant.export.max-bytes", Long.class, 2L * 1024 * 1024 * 1024);
             boolean snapshot = environment.getProperty("onevour.tenant.export.snapshot", Boolean.class, true);
-            TenantExporter exporter = exportStorage == null ? null
-                    : new TenantExporter(properties.getEngine().getDialect(), dataMover, exportStorage, application, Clock.systemUTC(),
-                    maxBytes, snapshot);
+            com.onevour.core.oniv.tenant.export.ExportConsistency consistency = snapshot
+                    ? com.onevour.core.oniv.tenant.export.ExportConsistency.parse(environment.getProperty("onevour.tenant.export.consistency"))
+                    : com.onevour.core.oniv.tenant.export.ExportConsistency.CHUNK;
+            TenantExporter exporter = null;
+            if (exportStorage != null) {
+                exporter = new TenantExporter(properties.getEngine().getDialect(), dataMover, exportStorage, application, Clock.systemUTC(),
+                        maxBytes, consistency);
+                exporter.setPartBytes(environment.getProperty("onevour.tenant.export.part-bytes", Long.class, 1024L * 1024 * 1024));
+                exporter.setSnapshotMaxBytes(environment.getProperty("onevour.tenant.export.snapshot-max-bytes", Long.class, 256L * 1024 * 1024));
+                exporter.setSnapshotMaxDuration(environment.getProperty("onevour.tenant.export.snapshot-max-duration", java.time.Duration.class,
+                        java.time.Duration.ofMinutes(5)));
+                exporter.setStatementTimeout(environment.getProperty("onevour.tenant.export.statement-timeout", java.time.Duration.class,
+                        java.time.Duration.ofMinutes(10)));
+                log.info("ekspor tenant: tempat {}, batas {} byte, part {} byte, konsistensi {}", exportStorage, maxBytes, exporter.getPartBytes(),
+                        consistency);
+            }
             TenantExportService service = new TenantExportService(routing, seeder, exporter, tenantExportStore, tenantExportExecutor,
                     files.getIfAvailable(), Clock.systemUTC());
             service.setSizes(sizes.getIfAvailable());
+            service.setMaxDuration(environment.getProperty("onevour.tenant.export.max-duration", java.time.Duration.class, java.time.Duration.ofHours(3)));
             if (exporter != null) service.schedule(tenantExportQueue, java.time.Duration.ofSeconds(30));
             purges.ifAvailable(p -> p.setExports(service));
             return service;
@@ -330,8 +375,9 @@ public class OnivTenantAutoConfiguration {
 
         static TenantExportStorage exportStorage(ObjectProvider<TenantExportStorage> storage, ObjectProvider<TenantArchiveStorage> archive,
                                                  Environment environment) {
-            TenantExportStorage own = storage.getIfAvailable();
-            if (own != null) return own;
+            for (TenantExportStorage own : (Iterable<TenantExportStorage>) storage.orderedStream()::iterator) {
+                if (own.usable()) return own;
+            }
             String localDir = environment.getProperty("onevour.tenant.export.local-dir");
             if (localDir != null && !localDir.trim().isEmpty()) return new LocalExportStorage(java.nio.file.Paths.get(localDir.trim()));
             TenantArchiveStorage bucket = archive.getIfAvailable();
