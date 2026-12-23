@@ -17,4 +17,9 @@ public class ProvisionExportRequest {
     private Long maxBytes;
     /** ukuran satu part ZIP (byte) dari paket di oniv; null = baku aplikasi (onevour.tenant.export.part-bytes) */
     private Long partBytes;
+    /**
+     * nama file unduhan di oniv tanpa ".zip" (mis. oniv-hr-HO-2026-12-24); manifest menyebut part dengan nama ini
+     * (part 2 = &lt;nama&gt;-part2.zip) supaya sama dengan file yang diterima pelanggan. null = nama internal
+     */
+    private String fileName;
 }

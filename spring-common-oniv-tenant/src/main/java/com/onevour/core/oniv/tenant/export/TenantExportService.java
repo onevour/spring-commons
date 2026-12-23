@@ -42,6 +42,7 @@ import java.util.regex.Pattern;
 public class TenantExportService {
 
     private static final Pattern EXPORT_ID = Pattern.compile("[A-Za-z0-9-]{8,64}");
+    private static final Pattern FILE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,119}");
 
     private final TenantRouting routing;
 
@@ -116,7 +117,8 @@ public class TenantExportService {
         Long maxBytes = request.getMaxBytes() == null || request.getMaxBytes() < 0 ? null : request.getMaxBytes();
         Long partBytes = request.getPartBytes() == null || request.getPartBytes() < 0 ? null : request.getPartBytes();
         Long estimate = existing.isPresent() ? existing.get().getEstimateBytes() : estimate(tenant.getTenantKey());
-        store.enqueue(exportId, tenant.getTenantKey(), tenant.getTenant().getOnivTenantId(), clock.millis(), maxBytes, partBytes, estimate);
+        store.enqueue(exportId, tenant.getTenantKey(), tenant.getTenant().getOnivTenantId(), clock.millis(), maxBytes, partBytes, estimate,
+                fileName(request.getFileName()));
         pump();
         return store.find(exportId).map(ExportStore.Export::result)
                 .orElseThrow(() -> new IllegalStateException("ekspor " + exportId + " hilang"));
@@ -210,7 +212,7 @@ public class TenantExportService {
             heartbeat.run();
             DataSource dataSource = routing.dataSource(tenant);
             Consumer<Consumer<TenantFile>> list = files == null ? null : sink -> TenantContext.run(key, () -> seeder.purgeFiles(dataSource, tenant, sink));
-            ExportOptions options = new ExportOptions(maxBytes, partBytes, estimate);
+            ExportOptions options = new ExportOptions(maxBytes, partBytes, estimate, export.getFileName());
             TenantExporter.Result result = TenantContext.call(key, () -> exporter.export(dataSource, tenant, exportId, excluded, list, files,
                     heartbeat, options));
             store.ready(exportId, result.getKey(), result, clock.millis());
@@ -218,6 +220,13 @@ public class TenantExportService {
             log.warn("ekspor tenant {} gagal ({}): {}", key, exportId, e.getMessage(), e);
             store.failed(exportId, e.getMessage(), clock.millis());
         }
+    }
+
+    /** nama file dari oniv tanpa ".zip"; huruf / angka / '.' / '_' / '-' saja, selain itu diabaikan (nama internal) */
+    static String fileName(String requested) {
+        if (requested == null) return null;
+        String name = requested.endsWith(".zip") ? requested.substring(0, requested.length() - 4) : requested;
+        return FILE_NAME.matcher(name).matches() ? name : null;
     }
 
     /** perkiraan ukuran data tenant; null = tidak ada {@link TenantSizeService} atau tidak terbaca */

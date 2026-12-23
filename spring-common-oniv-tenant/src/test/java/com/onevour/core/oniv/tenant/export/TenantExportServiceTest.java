@@ -201,6 +201,7 @@ class TenantExportServiceTest {
         when(routing.evict("9")).thenReturn(Optional.of(TenantExporterTest.tenant("9")));
         ProvisionExportRequest r = request("exp-9-000301");
         r.setPartBytes(32_768L);
+        r.setFileName("oniv-hr-HO-2026-12-24");
 
         // Act
         ProvisionExportResult result = service.start("9", r);
@@ -233,6 +234,9 @@ class TenantExportServiceTest {
         assertThat(ids).hasSize(20_000);
         assertThat(last).containsKey("manifest.json");
         assertThat(last.get("manifest.json")).contains("\"parts\"");
+        // ** manifest menyebut part dengan nama file yang diterima pelanggan dari oniv
+        assertThat(last.get("manifest.json")).contains("\"file\" : \"oniv-hr-HO-2026-12-24.zip\"")
+                .contains("\"file\" : \"oniv-hr-HO-2026-12-24-part2.zip\"").doesNotContain("exp-9-000301.part");
         // ** nama part tidak bisa sama dengan ekspor lain (export_id tanpa titik)
         assertThat(service.partKey("9", "exp-9-000301", 2)).isEqualTo("exports/HR/9/exp-9-000301.part2.zip");
         assertThatThrownBy(() -> service.partKey("9", "exp-9-000301", result.getParts() + 1)).hasMessageContaining("tidak punya part");
@@ -332,6 +336,14 @@ class TenantExportServiceTest {
         result.setBytes(bytes);
         when(sizes.size(any())).thenReturn(result);
         return sizes;
+    }
+
+    @Test
+    void shouldIgnoreUnsafeFileNameFromOniv() {
+        assertThat(TenantExportService.fileName("oniv-erp-CB1-2026-12-24.zip")).isEqualTo("oniv-erp-CB1-2026-12-24");
+        assertThat(TenantExportService.fileName("../etc/passwd")).isNull();
+        assertThat(TenantExportService.fileName("a\"b")).isNull();
+        assertThat(TenantExportService.fileName(null)).isNull();
     }
 
     private static ProvisionExportRequest request(String id) {

@@ -15,10 +15,22 @@ public final class ExportOptions {
     /** perkiraan ukuran data tenant (byte) dari {@code TenantSizeService}; null = tidak diketahui */
     private final Long estimateBytes;
 
+    /** nama file unduhan di oniv tanpa ".zip" untuk daftar part di manifest; null = nama internal */
+    private final String fileName;
+
     public ExportOptions(long maxBytes, long partBytes, Long estimateBytes) {
+        this(maxBytes, partBytes, estimateBytes, null);
+    }
+
+    public ExportOptions(long maxBytes, long partBytes, Long estimateBytes, String fileName) {
         this.maxBytes = maxBytes;
         this.partBytes = partBytes;
         this.estimateBytes = estimateBytes;
+        this.fileName = fileName;
+    }
+
+    public String getFileName() {
+        return fileName;
     }
 
     public long getMaxBytes() {

@@ -32,10 +32,11 @@ public class ExportStore {
 
     /** kolom 2.8.0 (part ZIP, batas per paket, perkiraan ukuran untuk urutan antrean); ditambahkan ke tabel lama */
     static final String[][] ADDED = {
-            {"parts_total", "INT"}, {"max_bytes", "BIGINT"}, {"part_bytes", "BIGINT"}, {"estimate_bytes", "BIGINT"}};
+            {"parts_total", "INT"}, {"max_bytes", "BIGINT"}, {"part_bytes", "BIGINT"}, {"estimate_bytes", "BIGINT"},
+            {"file_name", "VARCHAR(128)"}};
 
     private static final String COLUMNS = "export_id, tenant_key, oniv_tenant_id, status, storage_key, rows_total, tables_total, files_total, "
-            + "size_bytes, error, runner, started_at, heartbeat, finished_at, parts_total, max_bytes, part_bytes, estimate_bytes";
+            + "size_bytes, error, runner, started_at, heartbeat, finished_at, parts_total, max_bytes, part_bytes, estimate_bytes, file_name";
 
     /** 1 detik mundur per MB perkiraan ukuran */
     static final long BYTES_PER_DELAY_MS = 1024;
@@ -69,6 +70,7 @@ public class ExportStore {
         e.partBytes = rs.wasNull() ? null : part;
         long estimate = rs.getLong("estimate_bytes");
         e.estimateBytes = rs.wasNull() ? null : estimate;
+        e.fileName = rs.getString("file_name");
         return e;
     };
 
@@ -122,12 +124,18 @@ public class ExportStore {
      * @param estimateBytes perkiraan ukuran tenant untuk urutan antrean; null = dianggap kecil
      */
     public void enqueue(String exportId, String tenantKey, String onivTenantId, long now, Long maxBytes, Long partBytes, Long estimateBytes) {
+        enqueue(exportId, tenantKey, onivTenantId, now, maxBytes, partBytes, estimateBytes, null);
+    }
+
+    /** @param fileName nama file unduhan di oniv tanpa ".zip" (untuk manifest); null = nama internal */
+    public void enqueue(String exportId, String tenantKey, String onivTenantId, long now, Long maxBytes, Long partBytes, Long estimateBytes,
+                        String fileName) {
         Optional<Export> current = find(exportId);
         if (!current.isPresent()) {
             try {
                 jdbc.update("INSERT INTO " + TABLE + " (export_id, tenant_key, oniv_tenant_id, status, started_at, heartbeat, max_bytes, part_bytes, "
-                                + "estimate_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", exportId, tenantKey, onivTenantId, ProvisionExportResult.QUEUED,
-                        now, now, maxBytes, partBytes, estimateBytes);
+                                + "estimate_bytes, file_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", exportId, tenantKey, onivTenantId,
+                        ProvisionExportResult.QUEUED, now, now, maxBytes, partBytes, estimateBytes, fileName);
             } catch (DuplicateKeyException e) {
                 // ** dua permintaan bersamaan: yang lain sudah mencatat
             }
@@ -135,8 +143,8 @@ public class ExportStore {
         }
         if (ProvisionExportResult.FAILED.equals(current.get().status)) {
             jdbc.update("UPDATE " + TABLE + " SET status = ?, error = NULL, runner = NULL, started_at = ?, heartbeat = ?, finished_at = NULL, "
-                            + "max_bytes = ?, part_bytes = ?, estimate_bytes = ? WHERE export_id = ? AND status = ?", ProvisionExportResult.QUEUED, now,
-                    now, maxBytes, partBytes, estimateBytes, exportId, ProvisionExportResult.FAILED);
+                            + "max_bytes = ?, part_bytes = ?, estimate_bytes = ?, file_name = ? WHERE export_id = ? AND status = ?",
+                    ProvisionExportResult.QUEUED, now, now, maxBytes, partBytes, estimateBytes, fileName, exportId, ProvisionExportResult.FAILED);
         }
     }
 
@@ -217,6 +225,7 @@ public class ExportStore {
         private Long maxBytes;
         private Long partBytes;
         private Long estimateBytes;
+        private String fileName;
 
         /** jumlah part; null (ekspor lama) = 1 */
         public int getParts() {
@@ -229,6 +238,11 @@ public class ExportStore {
 
         public Long getPartBytes() {
             return partBytes;
+        }
+
+        /** nama file unduhan di oniv tanpa ".zip"; null = nama internal */
+        public String getFileName() {
+            return fileName;
         }
 
         public Long getEstimateBytes() {
