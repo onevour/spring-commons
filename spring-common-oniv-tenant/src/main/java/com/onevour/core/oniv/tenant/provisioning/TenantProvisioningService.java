@@ -83,7 +83,7 @@ public class TenantProvisioningService {
         DataSource dataSource = routing.dataSource(pending);
         schema.migrate(dataSource, pending);
         ProvisionTenantResult result = knownKey == null ? seeder.seed(dataSource, pending, request)
-                : TenantContext.call(knownKey, () -> seeder.seed(dataSource, pending, request));
+                : TenantContext.callProvisioning(knownKey, () -> seeder.seed(dataSource, pending, request));
         if (result == null || result.getExternalId() == null || result.getExternalId().trim().isEmpty()) {
             throw new IllegalStateException("TenantSeeder.seed wajib mengisi external_id");
         }
@@ -121,7 +121,7 @@ public class TenantProvisioningService {
 
     public String codes(String id, ProvisionCodesRequest request) {
         RoutedTenant tenant = writable(require(id));
-        return TenantContext.call(tenant.getTenantKey(), () -> seeder.codes(routing.dataSource(tenant), tenant, request));
+        return TenantContext.callProvisioning(tenant.getTenantKey(), () -> seeder.codes(routing.dataSource(tenant), tenant, request));
     }
 
     /** status registry sudah ditulis oniv; cache dibaca ulang lalu hook dipanggil */
@@ -167,10 +167,10 @@ public class TenantProvisioningService {
         RoutedTenant parent = writable(require(id));
         String siteKey = seeder.siteTenantKey(parent, request);
         if (siteKey == null) {
-            return TenantContext.call(parent.getTenantKey(), () -> seeder.addSite(routing.dataSource(parent), parent, request));
+            return TenantContext.callProvisioning(parent.getTenantKey(), () -> seeder.addSite(routing.dataSource(parent), parent, request));
         }
         RoutedTenant site = routing.find(siteKey).orElseGet(() -> routing.put(siteTenant(parent, siteKey, request)));
-        return TenantContext.call(siteKey, () -> seeder.addSite(routing.dataSource(site), site, request));
+        return TenantContext.callProvisioning(siteKey, () -> seeder.addSite(routing.dataSource(site), site, request));
     }
 
     public void updateSite(String id, String siteId, ProvisionSiteRequest request) {
@@ -208,7 +208,7 @@ public class TenantProvisioningService {
 
     public ProvisionUserResult createUser(String id, ProvisionUserRequest request) {
         RoutedTenant tenant = writable(require(id));
-        return TenantContext.call(tenant.getTenantKey(), () -> seeder.createUser(routing.dataSource(tenant), tenant, request));
+        return TenantContext.callProvisioning(tenant.getTenantKey(), () -> seeder.createUser(routing.dataSource(tenant), tenant, request));
     }
 
     public void userActive(String id, String accountId, boolean active) {
@@ -227,7 +227,7 @@ public class TenantProvisioningService {
         }
         request.setPreviousAccountId(previousAccountId);
         RoutedTenant tenant = writable(require(id));
-        return TenantContext.call(tenant.getTenantKey(),
+        return TenantContext.callProvisioning(tenant.getTenantKey(),
                 () -> seeder.moveUser(routing.dataSource(tenant), tenant, previousAccountId, request));
     }
 
@@ -254,8 +254,12 @@ public class TenantProvisioningService {
         return tenant;
     }
 
+    /**
+     * hook aplikasi untuk perintah oniv: boleh menulis walau tenant READ_ONLY (oniv yang membuatnya READ_ONLY, mis.
+     * saat pindah kantor pusat atau tagihan belum dibayar, lalu tetap mengirim status / modul / site / pengguna)
+     */
     private static void within(RoutedTenant tenant, Runnable work) {
-        TenantContext.run(tenant.getTenantKey(), work);
+        TenantContext.runProvisioning(tenant.getTenantKey(), work);
     }
 
     /** {id} di path: tenant key registry (external_id) atau tenant_id oniv */

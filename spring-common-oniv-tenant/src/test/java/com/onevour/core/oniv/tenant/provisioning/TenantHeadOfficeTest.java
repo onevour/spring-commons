@@ -10,6 +10,7 @@ import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.TenantRouting;
 import com.onevour.core.oniv.tenant.move.TenantMoveService;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSuspendRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeResult;
 import com.onevour.core.registry.model.RegistryTenant;
 import org.junit.jupiter.api.BeforeEach;
@@ -101,6 +102,30 @@ class TenantHeadOfficeTest {
         // Assert: hook boleh menulis; request biasa sesudahnya tetap hanya-baca
         org.mockito.Mockito.verify(hookConnection, org.mockito.Mockito.never()).setReadOnly(true);
         org.mockito.Mockito.verify(requestConnection).setReadOnly(true);
+        assertThat(TenantContext.isProvisioning()).isFalse();
+    }
+
+    @Test
+    void shouldLetStatusHookWriteThroughAppDataSourceWhenOnivMakesTenantReadOnly() throws Exception {
+        // Arrange: HR menyalin status ke sys_tenant lewat JdbcTemplate aplikasi saat oniv mengirim suspend READ_ONLY
+        RoutedTenant tenant = routing.find("T001").orElseThrow();
+        when(routing.require("T001")).thenReturn(tenant);
+        when(routing.evict("T001")).thenReturn(Optional.of(tenant));
+        TenantDataSource appDataSource = new TenantDataSource(mock(DataSource.class), routing);
+        java.sql.Connection hookConnection = mock(java.sql.Connection.class);
+        when(dataSource.getConnection()).thenReturn(hookConnection);
+        org.mockito.Mockito.doAnswer(i -> {
+            appDataSource.getConnection().close();
+            return null;
+        }).when(seeder).statusChanged(eq(dataSource), any(RoutedTenant.class), eq("READ_ONLY"));
+        ProvisionSuspendRequest request = new ProvisionSuspendRequest();
+        request.setMode("READ_ONLY");
+
+        // Act
+        service.suspend("T001", request);
+
+        // Assert
+        org.mockito.Mockito.verify(hookConnection, org.mockito.Mockito.never()).setReadOnly(true);
         assertThat(TenantContext.isProvisioning()).isFalse();
     }
 
