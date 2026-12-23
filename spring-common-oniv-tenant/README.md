@@ -544,11 +544,20 @@ melepasnya. Worker mencatat jumlah per status di log bila berubah. DDL sama untu
 ## Ekspor data pelanggan (2.7.0)
 
 - Baris yang diekspor = baris purge (`TenantDataMover.tables(.., PURGE)`), dibaca per 10.000 baris urut primary key.
-  Tenant aktif tetap berjalan; tabel dibaca bergantian, jadi data yang berubah selama ekspor bisa tidak konsisten antar
-  tabel (dicatat di `manifest.json`).
+  Semua tabel dibaca dalam satu transaksi read-only (PostgreSQL REPEATABLE READ, MariaDB `START TRANSACTION WITH
+  CONSISTENT SNAPSHOT`): konsisten antar tabel tanpa mengunci tulis, tetapi menahan vacuum / undo selama ekspor.
+  `onevour.tenant.export.snapshot=false` atau engine menolak = per chunk; `manifest.json` `consistency` menyebut mode.
+- Antrean: `POST` mencatat `QUEUED` di `oniv_tenant_export`; satu ekspor `RUNNING` per aplikasi (semua instance),
+  sisanya menunggu. Antrean dipompa saat ada permintaan, saat ekspor selesai, dan setiap 30 detik; tidak hilang saat
+  restart (pelari mati = heartbeat basi 10 menit, diambil lagi).
+- Batas ukuran `onevour.tenant.export.max-bytes` (baku 2 GB, 0 = tanpa batas): perkiraan ukuran tenant
+  (`TenantSizeService`) dicek sebelum mulai, dan ZIP berhenti bila melewatinya saat ditulis; keduanya `FAILED`
+  `EXPORT_TOO_LARGE` tanpa file setengah jadi. Storage lokal dengan ruang kosong kurang dari perkiraan + 512 MB =
+  `EXPORT_NO_SPACE`. ZIP ditulis stream langsung ke storage (tidak di memori).
 - Aplikasi wajib menyebut rahasia: `exportExcluded()` mengembalikan `ExportExclusions.none().table("sesi").columns("users", "password", "mfa_secret")`.
 - File lampiran ikut bila aplikasi punya `TenantFileStore.open` (daftar dari `purgeFiles`); yang tidak terbaca dicatat
   di `manifest.json` `files.missing`.
-- Tempat file: bean `TenantExportStorage` (bucket ekspor, prod), atau `onevour.tenant.export.local-dir`, atau (selain
-  profil `prod`) `${java.io.tmpdir}/oniv-exports`. Prod tanpa keduanya: 404 `NOT_IMPLEMENTED`. Matikan:
+- Tempat file, berurutan: bean `TenantExportStorage` (bucket ekspor), `onevour.tenant.export.local-dir` (volume yang
+  di-mount), bean `TenantArchiveStorage` (bucket arsip, key di bawah `exports/`), `onevour.tenant.archive.local-dir`.
+  Tidak ada satu pun = 404 `NOT_IMPLEMENTED`; tidak pernah di folder sementara container. Matikan:
   `onevour.tenant.export.enabled=false`. Catatan di tabel `oniv_tenant_export` (database utama).

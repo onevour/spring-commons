@@ -8,6 +8,7 @@ import com.onevour.core.oniv.tenant.provisioning.NotSupportedException;
 import com.onevour.core.oniv.tenant.provisioning.TenantFile;
 import com.onevour.core.oniv.tenant.provisioning.TenantFileStore;
 import com.onevour.core.oniv.tenant.provisioning.TenantSeeder;
+import com.onevour.core.oniv.tenant.provisioning.TenantSizeService;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionExportRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionExportResult;
 import lombok.extern.slf4j.Slf4j;
@@ -16,10 +17,13 @@ import javax.sql.DataSource;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -28,6 +32,11 @@ import java.util.regex.Pattern;
  * GET membaca status, GET file mengalirkan ZIP, DELETE menghapusnya. Berlaku untuk tenant aktif, read-only, maupun
  * ditangguhkan (tutup): baris dibaca dengan syarat tenant yang sama dengan purge. Kolom rahasia dari
  * {@link TenantSeeder#exportExcluded()}; aplikasi tanpa hook = 404 NOT_IMPLEMENTED (tidak ada ekspor berisi rahasia).
+ * <p>
+ * Antrean: permintaan dicatat QUEUED di {@link ExportStore} (tidak hilang saat restart); satu ekspor berjalan per
+ * aplikasi (semua instance), sisanya menunggu. Pompa antrean jalan saat ada permintaan, saat ekspor selesai, dan berkala
+ * ({@link #schedule}). Sebelum menulis: perkiraan ukuran tenant ({@link TenantSizeService}) dibandingkan batas
+ * {@link TenantExporter#getMaxBytes()} dan ruang kosong storage; ZIP juga berhenti bila melewati batas saat ditulis.
  */
 @Slf4j
 public class TenantExportService {
@@ -50,6 +59,12 @@ public class TenantExportService {
 
     private final String runner = UUID.randomUUID().toString();
 
+    /** perkiraan ukuran tenant sebelum mulai; null = hanya batas saat menulis */
+    private TenantSizeService sizes;
+
+    /** ruang kosong minimum yang disisakan di storage lokal setelah ekspor */
+    static final long SPACE_RESERVE = 512L * 1024 * 1024;
+
     public TenantExportService(TenantRouting routing, TenantSeeder seeder, TenantExporter exporter, ExportStore store,
                                ExecutorService executor, TenantFileStore files, Clock clock) {
         this.routing = Objects.requireNonNull(routing, "routing");
@@ -62,7 +77,22 @@ public class TenantExportService {
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
-    /** mulai (atau lanjutkan) ekspor; ekspor READY / sedang berjalan = status yang ada (idempoten) */
+    public void setSizes(TenantSizeService sizes) {
+        this.sizes = sizes;
+    }
+
+    /** pompa antrean berkala (ekspor yang tertinggal setelah restart / instance mati) */
+    public void schedule(ScheduledExecutorService scheduler, Duration every) {
+        scheduler.scheduleWithFixedDelay(() -> {
+            try {
+                pump();
+            } catch (RuntimeException e) {
+                log.warn("antrean ekspor gagal dibaca: {}", e.getMessage());
+            }
+        }, every.toMillis(), every.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /** catat (atau lanjutkan) ekspor; ekspor QUEUED / RUNNING / READY = status yang ada (idempoten), FAILED = antre lagi */
     public ProvisionExportResult start(String tenantKey, ProvisionExportRequest request) {
         if (request == null || request.getExportId() == null || !EXPORT_ID.matcher(request.getExportId()).matches()) {
             throw new TenantDatabaseException(400, "export_id wajib diisi (8-64 huruf / angka / '-')");
@@ -76,10 +106,8 @@ public class TenantExportService {
         if (existing.isPresent() && !tenant.getTenantKey().equals(existing.get().getTenantKey())) {
             throw new TenantDatabaseException(409, "EXPORT_MISMATCH: ekspor " + exportId + " milik tenant lain");
         }
-        if (store.claim(exportId, tenant.getTenantKey(), tenant.getTenant().getOnivTenantId(), runner, clock.millis())) {
-            executor.submit(() -> run(tenant, exportId, excluded));
-            log.info("ekspor tenant {} dimulai ({})", tenant.getTenantKey(), exportId);
-        }
+        store.enqueue(exportId, tenant.getTenantKey(), tenant.getTenant().getOnivTenantId(), clock.millis());
+        pump();
         return store.find(exportId).map(ExportStore.Export::result)
                 .orElseThrow(() -> new IllegalStateException("ekspor " + exportId + " hilang"));
     }
@@ -113,19 +141,62 @@ public class TenantExportService {
         store.deleteByTenant(tenantKey);
     }
 
-    private void run(RoutedTenant tenant, String exportId, ExportExclusions excluded) {
-        String key = tenant.getTenantKey();
+    /** jalankan antrean berikutnya bila tidak ada ekspor lain yang berjalan di aplikasi ini */
+    public synchronized void pump() {
+        if (exporter == null) return;
+        Optional<ExportStore.Export> next = store.claimNext(runner, clock.millis());
+        if (!next.isPresent()) return;
+        ExportStore.Export export = next.get();
+        log.info("ekspor tenant {} dimulai ({})", export.getTenantKey(), export.getExportId());
+        executor.submit(() -> {
+            try {
+                run(export.getTenantKey(), export.getExportId());
+            } finally {
+                pump();
+            }
+        });
+    }
+
+    private void run(String key, String exportId) {
         try {
-            DataSource dataSource = routing.dataSource(tenant);
-            Consumer<Consumer<TenantFile>> list = files == null ? null : sink -> TenantContext.run(key, () -> seeder.purgeFiles(dataSource, tenant, sink));
+            RoutedTenant tenant = routing.evict(key).filter(t -> key.equals(t.getTenantKey()))
+                    .orElseThrow(() -> new IllegalStateException("tenant " + key + " tidak terdaftar di registry"));
+            ExportExclusions excluded = seeder.exportExcluded();
+            if (excluded == null) throw new NotSupportedException("export");
             Runnable heartbeat = () -> {
                 if (!store.heartbeat(exportId, runner, clock.millis())) throw new IllegalStateException("ekspor " + exportId + " diambil pelari lain");
             };
+            checkSize(key);
+            heartbeat.run();
+            DataSource dataSource = routing.dataSource(tenant);
+            Consumer<Consumer<TenantFile>> list = files == null ? null : sink -> TenantContext.run(key, () -> seeder.purgeFiles(dataSource, tenant, sink));
             TenantExporter.Result result = TenantContext.call(key, () -> exporter.export(dataSource, tenant, exportId, excluded, list, files, heartbeat));
             store.ready(exportId, result.getKey(), result, clock.millis());
         } catch (RuntimeException e) {
             log.warn("ekspor tenant {} gagal ({}): {}", key, exportId, e.getMessage(), e);
             store.failed(exportId, e.getMessage(), clock.millis());
+        }
+    }
+
+    /**
+     * perkiraan ukuran tenant di atas batas = {@link ExportTooLargeException}; storage lokal tanpa ruang untuk perkiraan
+     * itu (+ cadangan) = EXPORT_NO_SPACE. Ukuran tidak bisa diukur = lanjut (batas tetap dijaga saat menulis).
+     */
+    private void checkSize(String key) {
+        if (sizes == null) return;
+        long estimate;
+        try {
+            estimate = sizes.size(key).getBytes();
+        } catch (RuntimeException e) {
+            log.warn("ekspor tenant {}: ukuran tidak terbaca, batas dijaga saat menulis: {}", key, e.getMessage());
+            return;
+        }
+        long max = exporter.getMaxBytes();
+        if (max > 0 && estimate > max) throw new ExportTooLargeException(max, estimate);
+        long usable = exporter.getStorage().usableBytes();
+        if (usable >= 0 && usable < estimate + SPACE_RESERVE) {
+            throw new IllegalStateException("EXPORT_NO_SPACE: ruang kosong tempat ekspor " + ExportTooLargeException.gb(usable)
+                    + ", perkiraan ekspor " + ExportTooLargeException.gb(estimate));
         }
     }
 

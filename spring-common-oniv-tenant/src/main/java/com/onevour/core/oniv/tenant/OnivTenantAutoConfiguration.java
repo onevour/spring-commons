@@ -262,9 +262,12 @@ public class OnivTenantAutoConfiguration {
     }
 
     /**
-     * ekspor data tenant untuk pelanggan (2.7.0). Tempat file = bean {@link TenantExportStorage} aplikasi (bucket ekspor),
-     * atau folder onevour.tenant.export.local-dir, atau (selain profil prod) folder sementara sistem. Prod tanpa keduanya =
-     * ekspor 404 NOT_IMPLEMENTED. Mati dengan onevour.tenant.export.enabled=false.
+     * ekspor data tenant untuk pelanggan (2.7.0). Tempat file, berurutan: bean {@link TenantExportStorage} aplikasi
+     * (bucket ekspor), folder onevour.tenant.export.local-dir (volume yang di-mount), bean {@link TenantArchiveStorage}
+     * aplikasi (bucket arsip, key di bawah exports/), folder onevour.tenant.archive.local-dir. Tidak ada satu pun = ekspor
+     * 404 NOT_IMPLEMENTED (tidak pernah di folder sementara sistem: hilang saat container diganti). Batas ukuran
+     * onevour.tenant.export.max-bytes (baku 2 GB, 0 = tanpa batas); snapshot konsisten onevour.tenant.export.snapshot
+     * (baku true). Mati dengan onevour.tenant.export.enabled=false.
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnWebApplication
@@ -286,28 +289,56 @@ public class OnivTenantAutoConfiguration {
             });
         }
 
+        @Bean(destroyMethod = "shutdownNow")
+        public java.util.concurrent.ScheduledExecutorService tenantExportQueue() {
+            return Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "tenant-export-queue");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+
         @Bean
         public TenantExportService tenantExportService(TenantRouting routing, TenantSeeder seeder, ObjectProvider<TenantDataMover> mover,
                                                        TenantDatabaseProperties properties, ExportStore tenantExportStore,
-                                                       ExecutorService tenantExportExecutor, ObjectProvider<TenantExportStorage> storage,
+                                                       ExecutorService tenantExportExecutor,
+                                                       java.util.concurrent.ScheduledExecutorService tenantExportQueue,
+                                                       ObjectProvider<TenantExportStorage> storage,
+                                                       ObjectProvider<TenantArchiveStorage> archiveStorage,
                                                        ObjectProvider<TenantFileStore> files, ObjectProvider<TenantPurgeService> purges,
-                                                       Environment environment) {
+                                                       ObjectProvider<TenantSizeService> sizes, Environment environment) {
             TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
             });
-            TenantExportStorage exportStorage = storage.getIfAvailable(() -> {
-                String localDir = environment.getProperty("onevour.tenant.export.local-dir");
-                if (localDir != null && !localDir.trim().isEmpty()) return new LocalExportStorage(java.nio.file.Paths.get(localDir.trim()));
-                if (environment.acceptsProfiles(Profiles.of("prod"))) return null;
-                return new LocalExportStorage(java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"), "oniv-exports"));
-            });
-            if (exportStorage == null) log.warn("ekspor tenant tidak aktif: tidak ada TenantExportStorage atau onevour.tenant.export.local-dir");
+            TenantExportStorage exportStorage = exportStorage(storage, archiveStorage, environment);
+            if (exportStorage == null) {
+                log.warn("ekspor tenant tidak aktif: tidak ada TenantExportStorage / TenantArchiveStorage atau "
+                        + "onevour.tenant.export.local-dir / onevour.tenant.archive.local-dir");
+            }
             String application = environment.getProperty("onevour.registry.application", "app");
+            long maxBytes = environment.getProperty("onevour.tenant.export.max-bytes", Long.class, 2L * 1024 * 1024 * 1024);
+            boolean snapshot = environment.getProperty("onevour.tenant.export.snapshot", Boolean.class, true);
             TenantExporter exporter = exportStorage == null ? null
-                    : new TenantExporter(properties.getEngine().getDialect(), dataMover, exportStorage, application, Clock.systemUTC());
+                    : new TenantExporter(properties.getEngine().getDialect(), dataMover, exportStorage, application, Clock.systemUTC(),
+                    maxBytes, snapshot);
             TenantExportService service = new TenantExportService(routing, seeder, exporter, tenantExportStore, tenantExportExecutor,
                     files.getIfAvailable(), Clock.systemUTC());
+            service.setSizes(sizes.getIfAvailable());
+            if (exporter != null) service.schedule(tenantExportQueue, java.time.Duration.ofSeconds(30));
             purges.ifAvailable(p -> p.setExports(service));
             return service;
+        }
+
+        static TenantExportStorage exportStorage(ObjectProvider<TenantExportStorage> storage, ObjectProvider<TenantArchiveStorage> archive,
+                                                 Environment environment) {
+            TenantExportStorage own = storage.getIfAvailable();
+            if (own != null) return own;
+            String localDir = environment.getProperty("onevour.tenant.export.local-dir");
+            if (localDir != null && !localDir.trim().isEmpty()) return new LocalExportStorage(java.nio.file.Paths.get(localDir.trim()));
+            TenantArchiveStorage bucket = archive.getIfAvailable();
+            if (bucket != null) return new com.onevour.core.oniv.tenant.export.ArchiveBackedExportStorage(bucket);
+            String archiveDir = environment.getProperty("onevour.tenant.archive.local-dir");
+            if (archiveDir != null && !archiveDir.trim().isEmpty()) return new LocalExportStorage(java.nio.file.Paths.get(archiveDir.trim()));
+            return null;
         }
     }
 

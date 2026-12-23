@@ -28,16 +28,28 @@ public final class TenantRowReader {
 
     private final TenantDataMover mover;
 
+    /** false = semua chunk dalam transaksi pemanggil (ekspor dengan snapshot konsisten); pemanggil yang commit */
+    private final boolean commitEachChunk;
+
     public TenantRowReader(DatabaseDialect dialect, TenantDataMover mover) {
+        this(dialect, mover, true);
+    }
+
+    public TenantRowReader(DatabaseDialect dialect, TenantDataMover mover, boolean commitEachChunk) {
         this.dialect = dialect;
         this.mover = mover;
+        this.commitEachChunk = commitEachChunk;
+    }
+
+    private void commit(Connection connection) throws SQLException {
+        if (commitEachChunk) connection.commit();
     }
 
     /** semua baris tenant di tabel; heartbeat tiap chunk. Hasil = jumlah baris dibaca */
     public long read(Connection connection, TenantTable table, TenantCursor.RowHandler rows, Runnable heartbeat) throws SQLException {
         mover.prepare(connection);
         List<String> pk = primaryKey(connection, table.getName());
-        connection.commit();
+        commit(connection);
         return pk.isEmpty() ? scan(connection, table, rows) : keyset(connection, table, pk, rows, heartbeat);
     }
 
@@ -52,7 +64,7 @@ public final class TenantRowReader {
         mover.prepare(connection);
         String sql = "SELECT * FROM " + dialect.quote(table.getName()) + where(table, null);
         long count = TenantCursor.forEach(connection, sql, table.getParams(), rows);
-        connection.commit();
+        commit(connection);
         return count;
     }
 
@@ -85,7 +97,7 @@ public final class TenantRowReader {
                 for (int i = 0; i < pk.size(); i++) values[i] = row.getObject(pk.get(i));
                 tail[0] = values;
             });
-            connection.commit();
+            commit(connection);
             total += chunk;
             heartbeat.run();
             if (chunk < CHUNK) return total;

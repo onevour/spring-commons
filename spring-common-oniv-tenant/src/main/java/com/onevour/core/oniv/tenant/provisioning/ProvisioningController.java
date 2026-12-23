@@ -254,7 +254,7 @@ public class ProvisioningController {
                                                         @PathVariable("id") String id, @RequestBody ProvisionExportRequest request) {
         guard.check(key);
         ProvisionExportResult result = exports().start(id, request);
-        if (ProvisionExportResult.RUNNING.equals(result.getStatus())) return ResponseEntity.accepted().body(result);
+        if (ProvisionExportResult.RUNNING.equals(result.getStatus()) || ProvisionExportResult.QUEUED.equals(result.getStatus())) return ResponseEntity.accepted().body(result);
         return ResponseEntity.ok(result);
     }
 

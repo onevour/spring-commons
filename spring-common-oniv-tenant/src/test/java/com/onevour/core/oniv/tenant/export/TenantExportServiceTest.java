@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -150,11 +151,85 @@ class TenantExportServiceTest {
         assertThat(retried.getStatus()).isEqualTo(ProvisionExportResult.READY);
     }
 
+    @Test
+    void shouldQueueSecondExportWhileOneRunsAndPickItUpAfterRestart() throws Exception {
+        // Arrange: pelari belum menjalankan apa pun (tugas ditahan), lalu instance "restart" dengan pelari baru
+        HeldExecutor held = new HeldExecutor();
+        ExportStore store = new ExportStore(main);
+        TenantExportService first = new TenantExportService(routing, seeder,
+                new TenantExporter(TenantExporterTest.H2, mover, new LocalExportStorage(folder), "HR", clock), store, held, null, clock);
+
+        // Act
+        ProvisionExportResult running = first.start("7", request("exp-7-000101"));
+        ProvisionExportResult queued = first.start("8", request("exp-8-000101"));
+        TenantExportService restarted = new TenantExportService(routing, seeder,
+                new TenantExporter(TenantExporterTest.H2, mover, new LocalExportStorage(folder), "HR", Clock.offset(clock, Duration.ofMinutes(11))),
+                store, executor, null, Clock.offset(clock, Duration.ofMinutes(11)));
+        restarted.pump();
+
+        // Assert: satu berjalan per aplikasi; antrean tersimpan dan dijalankan pelari baru (yang lama dianggap mati)
+        assertThat(running.getStatus()).isEqualTo(ProvisionExportResult.RUNNING);
+        assertThat(queued.getStatus()).isEqualTo(ProvisionExportResult.QUEUED);
+        assertThat(held.tasks).hasSize(1);
+        assertThat(restarted.status("7", "exp-7-000101").getStatus()).isEqualTo(ProvisionExportResult.READY);
+        assertThat(restarted.status("8", "exp-8-000101").getStatus()).isEqualTo(ProvisionExportResult.READY);
+    }
+
+    @Test
+    void shouldFailWithoutRetryLoopWhenExportExceedsSizeLimit() {
+        // Arrange: batas 200 byte, ZIP pasti lebih besar
+        TenantExportService limited = new TenantExportService(routing, seeder,
+                new TenantExporter(TenantExporterTest.H2, mover, new LocalExportStorage(folder), "HR", clock, 200, true),
+                new ExportStore(main), executor, null, clock);
+
+        // Act
+        ProvisionExportResult result = limited.start("7", request("exp-7-000201"));
+
+        // Assert: tidak ada file setengah jadi
+        assertThat(result.getStatus()).isEqualTo(ProvisionExportResult.FAILED);
+        assertThat(result.getError()).startsWith(ExportTooLargeException.CODE);
+        assertThat(folder.resolve("exports/HR/7/exp-7-000201.zip")).doesNotExist();
+    }
+
     private static ProvisionExportRequest request(String id) {
         ProvisionExportRequest r = new ProvisionExportRequest();
         r.setExportId(id);
         r.setOnivTenantId("01M9SWEEK98DV3SVT9CEW8FTHT");
         return r;
+    }
+
+    /** menyimpan tugas tanpa menjalankannya (pelari sibuk / mati) */
+    static final class HeldExecutor extends AbstractExecutorService {
+        final List<Runnable> tasks = new ArrayList<>();
+
+        @Override
+        public void execute(Runnable command) {
+            tasks.add(command);
+        }
+
+        @Override
+        public void shutdown() {
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            return new ArrayList<>();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return false;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return false;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return true;
+        }
     }
 
     /** menjalankan tugas langsung di thread pemanggil */

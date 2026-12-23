@@ -9,12 +9,14 @@ import lombok.Data;
 @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
 public class ProvisionExportResult {
 
+    /** menunggu giliran: satu ekspor berjalan per aplikasi, sisanya antre (tersimpan, tidak hilang saat restart) */
+    public static final String QUEUED = "QUEUED";
     public static final String RUNNING = "RUNNING";
     public static final String READY = "READY";
     public static final String FAILED = "FAILED";
 
     private String exportId;
-    /** RUNNING, READY (file bisa diunduh lewat GET .../file), FAILED (error; POST lagi = ulang) */
+    /** QUEUED, RUNNING, READY (file bisa diunduh lewat GET .../file), FAILED (error; POST lagi = ulang) */
     private String status;
     private Long rows;
     private Integer tables;

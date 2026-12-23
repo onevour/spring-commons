@@ -70,27 +70,52 @@ public class ExportStore {
     }
 
     /**
-     * ambil ekspor untuk {@code runner}: baru, gagal sebelumnya, atau berjalan dengan heartbeat basi.
-     *
-     * @return false = sedang dijalankan pelari lain yang masih hidup, atau sudah READY
+     * catat permintaan ekspor: baru = QUEUED, FAILED = QUEUED lagi (ulang). Yang QUEUED / RUNNING / READY dibiarkan
+     * (idempoten).
      */
-    public boolean claim(String exportId, String tenantKey, String onivTenantId, String runner, long now) {
+    public void enqueue(String exportId, String tenantKey, String onivTenantId, long now) {
         Optional<Export> current = find(exportId);
         if (!current.isPresent()) {
             try {
-                jdbc.update("INSERT INTO " + TABLE + " (export_id, tenant_key, oniv_tenant_id, status, runner, started_at, heartbeat) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?)", exportId, tenantKey, onivTenantId, ProvisionExportResult.RUNNING, runner, now, now);
-                return true;
+                jdbc.update("INSERT INTO " + TABLE + " (export_id, tenant_key, oniv_tenant_id, status, started_at, heartbeat) "
+                        + "VALUES (?, ?, ?, ?, ?, ?)", exportId, tenantKey, onivTenantId, ProvisionExportResult.QUEUED, now, now);
             } catch (DuplicateKeyException e) {
-                return false;
+                // ** dua permintaan bersamaan: yang lain sudah mencatat
             }
+            return;
         }
-        Export old = current.get();
-        if (ProvisionExportResult.READY.equals(old.status)) return false;
-        if (ProvisionExportResult.RUNNING.equals(old.status) && old.heartbeat >= now - STALE.toMillis()) return false;
-        return jdbc.update("UPDATE " + TABLE + " SET status = ?, error = NULL, runner = ?, started_at = ?, heartbeat = ?, finished_at = NULL "
-                        + "WHERE export_id = ? AND heartbeat = ? AND status = ?", ProvisionExportResult.RUNNING, runner, now, now, exportId,
-                old.heartbeat, old.status) == 1;
+        if (ProvisionExportResult.FAILED.equals(current.get().status)) {
+            jdbc.update("UPDATE " + TABLE + " SET status = ?, error = NULL, runner = NULL, started_at = ?, heartbeat = ?, finished_at = NULL "
+                    + "WHERE export_id = ? AND status = ?", ProvisionExportResult.QUEUED, now, now, exportId, ProvisionExportResult.FAILED);
+        }
+    }
+
+    /**
+     * ambil antrean berikutnya untuk {@code runner} bila tidak ada ekspor lain yang berjalan (heartbeat segar) di
+     * aplikasi ini: QUEUED tertua, atau RUNNING yang pelarinya mati (heartbeat lebih tua dari {@link #STALE}).
+     */
+    public Optional<Export> claimNext(String runner, long now) {
+        long stale = now - STALE.toMillis();
+        Integer running = jdbc.queryForObject("SELECT COUNT(*) FROM " + TABLE + " WHERE status = ? AND heartbeat >= ?", Integer.class,
+                ProvisionExportResult.RUNNING, stale);
+        if (running != null && running > 0) return Optional.empty();
+        List<Export> next = jdbc.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE status = ? OR (status = ? AND heartbeat < ?) "
+                + "ORDER BY started_at, export_id LIMIT 1", ROW, ProvisionExportResult.QUEUED, ProvisionExportResult.RUNNING, stale);
+        if (next.isEmpty()) return Optional.empty();
+        Export candidate = next.get(0);
+        int claimed = jdbc.update("UPDATE " + TABLE + " SET status = ?, error = NULL, runner = ?, heartbeat = ?, finished_at = NULL "
+                        + "WHERE export_id = ? AND status = ? AND heartbeat = ?", ProvisionExportResult.RUNNING, runner, now,
+                candidate.exportId, candidate.status, candidate.heartbeat);
+        if (claimed != 1) return Optional.empty();
+        // ** dua instance bisa mengambil bersamaan: yang bukan pertama (started_at, export_id) mengembalikan miliknya ke antrean
+        List<String> runners = jdbc.queryForList("SELECT export_id FROM " + TABLE + " WHERE status = ? AND heartbeat >= ? "
+                + "ORDER BY started_at, export_id", String.class, ProvisionExportResult.RUNNING, stale);
+        if (runners.size() > 1 && !candidate.exportId.equals(runners.get(0))) {
+            jdbc.update("UPDATE " + TABLE + " SET status = ?, runner = NULL WHERE export_id = ? AND runner = ?", ProvisionExportResult.QUEUED,
+                    candidate.exportId, runner);
+            return Optional.empty();
+        }
+        return find(candidate.exportId);
     }
 
     public boolean heartbeat(String exportId, String runner, long now) {

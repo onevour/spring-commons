@@ -19,6 +19,11 @@ public class LocalArchiveStorage implements TenantArchiveStorage {
         this.root = root.toAbsolutePath().normalize();
     }
 
+    /** folder induk */
+    protected Path root() {
+        return root;
+    }
+
     private Path resolve(String key) {
         Path path = root.resolve(key).normalize();
         if (!path.startsWith(root)) throw new IllegalArgumentException("key arsip di luar folder: " + key);

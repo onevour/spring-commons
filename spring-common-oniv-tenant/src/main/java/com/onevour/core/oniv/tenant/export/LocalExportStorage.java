@@ -10,4 +10,15 @@ public class LocalExportStorage extends LocalArchiveStorage implements TenantExp
     public LocalExportStorage(Path root) {
         super(root);
     }
+
+    /** ruang kosong disk folder ekspor (folder dibuat bila belum ada) */
+    @Override
+    public long usableBytes() {
+        try {
+            java.nio.file.Files.createDirectories(root());
+            return java.nio.file.Files.getFileStore(root()).getUsableSpace();
+        } catch (java.io.IOException e) {
+            return -1;
+        }
+    }
 }

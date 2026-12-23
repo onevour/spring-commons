@@ -116,6 +116,8 @@ class TenantExporterTest {
         assertThat(manifest.get("tenant_key").asText()).isEqualTo("7");
         assertThat(manifest.get("tables").get(1).get("rows").asLong()).isEqualTo(25_001L);
         assertThat(manifest.get("excluded").get("tables").toString()).contains("sec_session");
+        // ** H2 menolak START TRANSACTION WITH CONSISTENT SNAPSHOT (dialek MariaDB): jalur cadangan per chunk; snapshot asli di ExportSnapshotIT
+        assertThat(manifest.get("consistency").asText()).isEqualTo("PER_CHUNK");
     }
 
     @Test

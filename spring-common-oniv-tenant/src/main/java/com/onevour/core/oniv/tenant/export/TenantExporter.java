@@ -48,9 +48,11 @@ import java.util.zip.ZipOutputStream;
  * <li>{@code files/<store>/<key>}: file lampiran tenant (bila aplikasi menyediakan {@link TenantFileStore#open});</li>
  * <li>{@code manifest.json}: daftar tabel, kolom, jumlah baris, tabel / kolom rahasia yang dikecualikan.</li>
  * </ul>
- * Ditulis stream (per chunk keyset {@value TenantRowReader#CHUNK} baris, tidak dikumpulkan di memori). Tenant yang masih
- * aktif tetap berjalan; tabel dibaca bergantian, jadi baris yang berubah selama ekspor bisa tidak konsisten antar tabel
- * (dicatat di manifest).
+ * Ditulis stream (per chunk keyset {@value TenantRowReader#CHUNK} baris, tidak dikumpulkan di memori), berhenti dengan
+ * {@link ExportTooLargeException} bila ZIP melewati {@code maxBytes}. Dengan {@code snapshot} (baku) semua tabel dibaca
+ * dalam satu transaksi read-only REPEATABLE READ (PostgreSQL) / START TRANSACTION WITH CONSISTENT SNAPSHOT (MariaDB):
+ * konsisten antar tabel tanpa mengunci tulis (MVCC), tetapi menahan vacuum / undo selama ekspor. Tanpa snapshot (atau
+ * engine menolaknya) tabel dibaca per chunk dengan transaksi pendek; manifest menyebut mode yang dipakai.
  */
 @Slf4j
 public class TenantExporter {
@@ -69,12 +71,28 @@ public class TenantExporter {
 
     private final ObjectMapper json = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 
+    /** batas ukuran ZIP; <= 0 = tanpa batas */
+    private final long maxBytes;
+
+    private final boolean snapshot;
+
     public TenantExporter(DatabaseDialect dialect, TenantDataMover mover, TenantExportStorage storage, String application, Clock clock) {
+        this(dialect, mover, storage, application, clock, 0, true);
+    }
+
+    public TenantExporter(DatabaseDialect dialect, TenantDataMover mover, TenantExportStorage storage, String application, Clock clock,
+                          long maxBytes, boolean snapshot) {
         this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.mover = Objects.requireNonNull(mover, "mover");
         this.storage = Objects.requireNonNull(storage, "storage");
         this.application = Objects.requireNonNull(application, "application");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.maxBytes = maxBytes;
+        this.snapshot = snapshot;
+    }
+
+    public long getMaxBytes() {
+        return maxBytes;
     }
 
     public TenantExportStorage getStorage() {
@@ -107,38 +125,50 @@ public class TenantExporter {
         manifest.put("tenant_key", tenant.getTenantKey());
         manifest.put("oniv_tenant_id", tenant.getTenant().getOnivTenantId());
         manifest.put("created_at", clock.instant().toString());
-        manifest.put("note", "Tabel dibaca bergantian per 10.000 baris; data yang berubah selama ekspor bisa tidak konsisten antar tabel. "
-                + "Kolom rahasia (kata sandi, token, sesi, kunci) tidak ikut.");
         Map<String, Object> skipped = new LinkedHashMap<>();
         skipped.put("tables", new ArrayList<>(excluded.getTables()));
         skipped.put("columns", excluded.getColumns());
         manifest.put("excluded", skipped);
         List<Map<String, Object>> tables = new ArrayList<>();
         manifest.put("tables", tables);
-        TenantRowReader reader = new TenantRowReader(dialect, mover);
         Result result = new Result(key);
-        try (CountingOutputStream raw = new CountingOutputStream(storage.create(key));
+        try (CountingOutputStream raw = new CountingOutputStream(storage.create(key), maxBytes);
              ZipOutputStream zip = new ZipOutputStream(raw, StandardCharsets.UTF_8)) {
             try (Connection connection = dataSource.getConnection()) {
                 boolean auto = connection.getAutoCommit();
+                boolean readOnly = connection.isReadOnly();
+                int isolation = connection.getTransactionIsolation();
                 connection.setAutoCommit(false);
                 execute(connection, dialect.beforeMove());
+                boolean consistent = snapshot && beginSnapshot(connection);
+                manifest.put("consistency", consistent ? "SNAPSHOT" : "PER_CHUNK");
+                manifest.put("note", (consistent
+                        ? "Semua tabel dibaca dalam satu snapshot transaksi: konsisten antar tabel pada saat ekspor dimulai. "
+                        : "Tabel dibaca bergantian per 10.000 baris; data yang berubah selama ekspor bisa tidak konsisten antar tabel. ")
+                        + "Kolom rahasia (kata sandi, token, sesi, kunci) tidak ikut.");
+                TenantRowReader reader = new TenantRowReader(dialect, mover, !consistent);
                 try {
                     mover.prepare(connection);
                     List<TenantTable> list = new ArrayList<>(mover.tables(connection, tenant, MovePurpose.PURGE));
-                    connection.commit();
+                    if (!consistent) connection.commit();
                     int position = 0;
                     Set<String> seen = new LinkedHashSet<>();
                     for (TenantTable table : list) {
                         // ** satu tabel bisa muncul beberapa kali di daftar purge (urutan hapus); diekspor sekali
                         if (excluded.excludesTable(table.getName()) || !seen.add(table.getName().toLowerCase(Locale.ROOT))) continue;
-                        Map<String, Object> entry = table(connection, reader, zip, table, ++position, excluded, heartbeat);
+                        Map<String, Object> entry = table(connection, reader, zip, table, ++position, excluded, heartbeat, !consistent);
                         tables.add(entry);
                         result.rows += ((Number) entry.get("rows")).longValue();
                     }
                 } finally {
+                    // ** hanya membaca: snapshot diakhiri tanpa perubahan
+                    connection.rollback();
                     execute(connection, dialect.afterMove());
                     connection.setAutoCommit(auto);
+                    if (consistent) {
+                        connection.setReadOnly(readOnly);
+                        connection.setTransactionIsolation(isolation);
+                    }
                 }
             }
             result.tables = tables.size();
@@ -161,8 +191,35 @@ public class TenantExporter {
         return result;
     }
 
+    /**
+     * mulai transaksi snapshot read-only; engine menolak = false (baca per chunk). Dipanggil sebelum query pertama
+     * transaksi.
+     */
+    private boolean beginSnapshot(Connection connection) {
+        try {
+            connection.commit();
+            connection.setReadOnly(true);
+            connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            if (dialect instanceof com.onevour.core.oniv.tenant.dialect.MariaDbDialect) {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+                }
+            }
+            return true;
+        } catch (SQLException e) {
+            log.warn("ekspor: snapshot konsisten tidak tersedia, dibaca per chunk: {}", e.getMessage());
+            try {
+                connection.rollback();
+                connection.setReadOnly(false);
+            } catch (SQLException ignored) {
+                // ** koneksi tetap dipakai dalam mode per chunk
+            }
+            return false;
+        }
+    }
+
     private Map<String, Object> table(Connection connection, TenantRowReader reader, ZipOutputStream zip, TenantTable table, int position,
-                                      ExportExclusions excluded, Runnable heartbeat) throws SQLException, IOException {
+                                      ExportExclusions excluded, Runnable heartbeat, boolean commit) throws SQLException, IOException {
         String name = table.getName();
         String file = "tables/" + String.format(Locale.ROOT, "%03d", position) + "-" + name + ".csv";
         List<Integer> indexes = new ArrayList<>();
@@ -180,7 +237,7 @@ public class TenantExporter {
                 header.add(column.toLowerCase(Locale.ROOT));
             }
         }
-        connection.commit();
+        if (commit) connection.commit();
         zip.putNextEntry(new ZipEntry(file));
         // ** writer tidak ditutup: menutupnya menutup ZIP; cukup flush sebelum entri berikutnya
         Writer writer = new OutputStreamWriter(new NonClosing(zip), StandardCharsets.UTF_8);
@@ -332,22 +389,30 @@ public class TenantExporter {
     }
 
     private static final class CountingOutputStream extends FilterOutputStream {
+        private final long max;
         private long count;
 
-        CountingOutputStream(OutputStream out) {
+        CountingOutputStream(OutputStream out, long max) {
             super(out);
+            this.max = max;
         }
 
         @Override
         public void write(int b) throws IOException {
+            check(1);
             out.write(b);
             count++;
         }
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
+            check(len);
             out.write(b, off, len);
             count += len;
+        }
+
+        private void check(int len) {
+            if (max > 0 && count + len > max) throw new ExportTooLargeException(max, null);
         }
     }
 

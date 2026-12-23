@@ -8,4 +8,9 @@ import com.onevour.core.oniv.tenant.archive.TenantArchiveStorage;
  * diberikan ke pelanggan.
  */
 public interface TenantExportStorage extends TenantArchiveStorage {
+
+    /** ruang kosong tempat ekspor (byte); -1 = tidak diketahui (bucket) */
+    default long usableBytes() {
+        return -1;
+    }
 }
