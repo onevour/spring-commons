@@ -193,7 +193,8 @@ public class TenantProvisioningService {
             throw new TenantDatabaseException(409, "TENANT_MISMATCH: tenant " + tenant.getTenantKey() + " milik " + owner
                     + ", bukan " + request.getFromTenantId());
         }
-        ProvisionHeadOfficeResult result = TenantContext.call(tenant.getTenantKey(),
+        // oniv membuat tenant READ_ONLY selama pindah pusat, lalu meminta aplikasi mengubah datanya: tulis diizinkan
+        ProvisionHeadOfficeResult result = TenantContext.callProvisioning(tenant.getTenantKey(),
                 () -> seeder.headOfficeMoved(routing.dataSource(tenant), tenant, request));
         log.info("tenant {} kantor pusat {} -> {} (pindah {}): {}", tenant.getTenantKey(), request.getFromSiteId(),
                 request.getToSiteId(), request.getMoveId(), result == null ? null : result.getStatus());

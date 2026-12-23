@@ -16,6 +16,8 @@ public final class TenantContext {
 
     private static final ThreadLocal<String> DATABASE = new ThreadLocal<>();
 
+    private static final ThreadLocal<Boolean> PROVISIONING = new ThreadLocal<>();
+
     private TenantContext() {
     }
 
@@ -41,6 +43,35 @@ public final class TenantContext {
     public static void clear() {
         CURRENT.remove();
         DATABASE.remove();
+        PROVISIONING.remove();
+    }
+
+    /**
+     * true selama perintah provisioning dari oniv berjalan ({@link #callProvisioning}): koneksi tenant READ_ONLY tetap
+     * boleh menulis, karena oniv sendiri yang membuat tenant hanya-baca (mis. saat pindah kantor pusat) lalu meminta
+     * aplikasi mengubah datanya
+     */
+    public static boolean isProvisioning() {
+        return Boolean.TRUE.equals(PROVISIONING.get());
+    }
+
+    /** {@link #call} untuk perintah provisioning oniv: penulisan diizinkan walau tenant READ_ONLY */
+    public static <T> T callProvisioning(String tenantKey, Supplier<T> work) {
+        Boolean previous = PROVISIONING.get();
+        PROVISIONING.set(Boolean.TRUE);
+        try {
+            return call(tenantKey, work);
+        } finally {
+            if (previous == null) PROVISIONING.remove();
+            else PROVISIONING.set(previous);
+        }
+    }
+
+    public static void runProvisioning(String tenantKey, Runnable work) {
+        callProvisioning(tenantKey, () -> {
+            work.run();
+            return null;
+        });
     }
 
     /** jalankan pekerjaan untuk satu tenant; tenant sebelumnya dipulihkan sesudahnya */

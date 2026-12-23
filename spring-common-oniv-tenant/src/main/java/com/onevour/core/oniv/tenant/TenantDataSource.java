@@ -9,7 +9,7 @@ import java.sql.SQLException;
 /**
  * DataSource utama aplikasi (bean "dataSource"): koneksi ke database tenant {@link TenantContext#current()}, atau ke
  * database utama bila tidak ada tenant. Tenant yang sedang pindah DB (maintenance) ditolak 503; READ_ONLY mendapat
- * koneksi read-only.
+ * koneksi read-only, kecuali selama perintah provisioning oniv ({@link TenantContext#isProvisioning()}).
  */
 public class TenantDataSource extends AbstractDataSource {
 
@@ -48,7 +48,7 @@ public class TenantDataSource extends AbstractDataSource {
         }
         DataSource dataSource = routing.dataSource(tenant);
         Connection connection = username == null ? dataSource.getConnection() : dataSource.getConnection(username, password);
-        if (tenant.isReadOnly()) connection.setReadOnly(true);
+        if (tenant.isReadOnly() && !TenantContext.isProvisioning()) connection.setReadOnly(true);
         return connection;
     }
 

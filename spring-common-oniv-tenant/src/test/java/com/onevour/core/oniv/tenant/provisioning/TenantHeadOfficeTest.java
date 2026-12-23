@@ -5,6 +5,7 @@ import com.onevour.core.oniv.tenant.NodeCatalog;
 import com.onevour.core.oniv.tenant.NodeCredentials;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantContext;
+import com.onevour.core.oniv.tenant.TenantDataSource;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.TenantRouting;
 import com.onevour.core.oniv.tenant.move.TenantMoveService;
@@ -71,6 +72,36 @@ class TenantHeadOfficeTest {
         // Assert
         assertThat(result.getStatus()).isEqualTo(ProvisionHeadOfficeResult.DONE);
         assertThat(seen[0]).isEqualTo("T001");
+    }
+
+    @Test
+    void shouldLetAppHookWriteThroughAppDataSourceWhileTenantIsReadOnly() throws Exception {
+        // Arrange: aplikasi seperti ERP menulis lewat JPA (DataSource utama aplikasi), bukan lewat [dataSource] hook
+        RoutedTenant tenant = routing.find("T001").orElseThrow();
+        when(routing.require("T001")).thenReturn(tenant);
+        TenantDataSource appDataSource = new TenantDataSource(mock(DataSource.class), routing);
+        java.sql.Connection hookConnection = mock(java.sql.Connection.class);
+        java.sql.Connection requestConnection = mock(java.sql.Connection.class);
+        when(dataSource.getConnection()).thenReturn(hookConnection, requestConnection);
+        when(seeder.headOfficeMoved(eq(dataSource), any(RoutedTenant.class), any(ProvisionHeadOfficeRequest.class))).thenAnswer(i -> {
+            appDataSource.getConnection().close();
+            return new ProvisionHeadOfficeResult(ProvisionHeadOfficeResult.DONE);
+        });
+
+        // Act
+        service.headOffice("T001", request(OLD_HO, NEW_HO));
+        TenantContext.call("T001", () -> {
+            try {
+                return appDataSource.getConnection();
+            } catch (java.sql.SQLException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+
+        // Assert: hook boleh menulis; request biasa sesudahnya tetap hanya-baca
+        org.mockito.Mockito.verify(hookConnection, org.mockito.Mockito.never()).setReadOnly(true);
+        org.mockito.Mockito.verify(requestConnection).setReadOnly(true);
+        assertThat(TenantContext.isProvisioning()).isFalse();
     }
 
     @Test
