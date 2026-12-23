@@ -67,7 +67,8 @@ class JdbcMoveStoreTest {
         assertThat(store.tables("4-A").get(1).isDone()).isTrue();
         store.clearTables("4-A");
         assertThat(store.tables("4-A")).isEmpty();
-        assertThat(TenantTables.LIBRARY_TABLES).contains(JdbcMoveStore.TABLES, TriggerChangeCapture.LOG);
+        assertThat(TenantTables.LIBRARY_TABLES).contains(JdbcMoveStore.TABLES, TriggerChangeCapture.LOG,
+                com.onevour.core.oniv.tenant.export.ExportStore.TABLE);
     }
 
     @Test

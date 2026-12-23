@@ -26,7 +26,8 @@ public final class TenantTables {
             com.onevour.core.oniv.tenant.provisioning.FilePurgeQueue.TABLE,
             com.onevour.core.oniv.tenant.provisioning.PurgeStore.TABLE,
             com.onevour.core.oniv.tenant.provisioning.PurgeStore.TABLES,
-            com.onevour.core.oniv.tenant.archive.ArchiveStore.TABLE);
+            com.onevour.core.oniv.tenant.archive.ArchiveStore.TABLE,
+            com.onevour.core.oniv.tenant.export.ExportStore.TABLE);
 
     /** kolom pertama syarat baris, mis. {@code company_id = ?} / {@code "company_id" IN (..)} */
     private static final java.util.regex.Pattern FILTER_COLUMN =
