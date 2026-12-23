@@ -7,6 +7,8 @@ import com.onevour.core.oniv.tenant.TenantContext;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.TenantRouting;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSuspendRequest;
@@ -174,6 +176,28 @@ public class TenantProvisioningService {
     public void updateSite(String id, String siteId, ProvisionSiteRequest request) {
         RoutedTenant tenant = writable(require(id));
         within(tenant, () -> seeder.updateSite(routing.dataSource(tenant), tenant, siteId, request));
+    }
+
+    /**
+     * pindah HO company produk. tenant_id oniv di registry harus HO lama (belum pindah) atau HO baru (langkah registry
+     * oniv sudah jalan, panggilan ulang / batal); selain itu 409 TENANT_MISMATCH.
+     */
+    public ProvisionHeadOfficeResult headOffice(String id, ProvisionHeadOfficeRequest request) {
+        if (request == null || blank(request.getFromTenantId()) || blank(request.getToTenantId())
+                || blank(request.getFromSiteId()) || blank(request.getToSiteId()) || blank(request.getMoveId())) {
+            throw new TenantDatabaseException(400, "move_id, from_tenant_id, to_tenant_id, from_site_id, to_site_id wajib diisi");
+        }
+        RoutedTenant tenant = writable(require(id));
+        String owner = tenant.getTenant().getOnivTenantId();
+        if (owner != null && !owner.equals(request.getFromTenantId()) && !owner.equals(request.getToTenantId())) {
+            throw new TenantDatabaseException(409, "TENANT_MISMATCH: tenant " + tenant.getTenantKey() + " milik " + owner
+                    + ", bukan " + request.getFromTenantId());
+        }
+        ProvisionHeadOfficeResult result = TenantContext.call(tenant.getTenantKey(),
+                () -> seeder.headOfficeMoved(routing.dataSource(tenant), tenant, request));
+        log.info("tenant {} kantor pusat {} -> {} (pindah {}): {}", tenant.getTenantKey(), request.getFromSiteId(),
+                request.getToSiteId(), request.getMoveId(), result == null ? null : result.getStatus());
+        return result == null ? new ProvisionHeadOfficeResult(ProvisionHeadOfficeResult.DONE) : result;
     }
 
     public void siteStatus(String id, String siteId, String status, String reason) {

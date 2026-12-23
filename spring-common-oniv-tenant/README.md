@@ -284,6 +284,7 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | POST | `/tenants/{id}/move` | 202; pindah berjalan di latar. Body `{database, online, tls_required}`; `online: true` = pindah online (2.6.0); `tls_required: true` = semua koneksi pindah TLS terverifikasi (2.6.1), 422 `MOVE_TLS_REQUIRED` / `MOVE_TLS_FAILED` bila cek awal TLS gagal |
 | POST | `/tenants/{id}/move/cutover` | (2.6.0) 202; pindah online yang `READY`, setelah oniv mencatat `MOVING` |
 | POST | `/tenants/{id}/placement/evict` | 204; baca ulang tenant dari registry |
+| POST | `/tenants/{id}/head-office` | pindah kantor pusat company produk (sejak 2.7.0): body `{move_id, from_tenant_id, to_tenant_id, from_site_id, to_site_id, reason}`, jawab `200 {status: DONE \| ALREADY_DONE}`. Registry `oniv_tenant_id` harus from atau to (selain itu 409 `TENANT_MISMATCH`). Hook `TenantSeeder.headOfficeMoved`, idempoten dan dua arah (batal = from / to ditukar). Tanpa hook: 404 `NOT_IMPLEMENTED` |
 | POST | `/tenants/{tenantKey}/purge` | (2.4.0) 200 `{tenant_key, status, mode, tables, rows, duration_ms}`; body `{oniv_tenant_id, reason}`. Lihat [Purge](#purge-240) |
 | POST | `/tenants/{id}/sites` | 200 `{site_id, login_url}` |
 | PUT | `/tenants/{id}/sites/{siteId}` | 204 |

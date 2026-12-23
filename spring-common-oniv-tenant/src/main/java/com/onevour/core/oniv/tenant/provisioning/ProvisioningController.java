@@ -8,6 +8,8 @@ import com.onevour.core.oniv.tenant.move.OnlineMoveNotSuitableException;
 import com.onevour.core.oniv.tenant.move.TenantMoveService;
 import com.onevour.core.oniv.tenant.move.TenantRows;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionModulesRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionPurgeRequest;
@@ -216,6 +218,14 @@ public class ProvisioningController {
                                        @PathVariable("id") String id, @RequestBody ProvisionSiteRequest request) {
         guard.check(key);
         return service.addSite(id, request);
+    }
+
+    /** pindah kantor pusat company produk; {id} = tenant key aplikasi (external_id) atau tenant_id oniv */
+    @PostMapping("/tenants/{id}/head-office")
+    public ProvisionHeadOfficeResult headOffice(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                                @PathVariable("id") String id, @RequestBody ProvisionHeadOfficeRequest request) {
+        guard.check(key);
+        return service.headOffice(id, request);
     }
 
     @PutMapping("/tenants/{id}/sites/{siteId}")

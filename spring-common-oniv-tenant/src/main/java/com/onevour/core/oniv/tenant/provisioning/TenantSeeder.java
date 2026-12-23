@@ -3,6 +3,8 @@ package com.onevour.core.oniv.tenant.provisioning;
 import com.onevour.core.oniv.tenant.central.OnivManaged;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionSiteResult;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionTenantRequest;
@@ -142,6 +144,17 @@ public interface TenantSeeder {
      */
     default void renameSite(DataSource dataSource, RoutedTenant tenant, String siteId, String siteName, String companyName) {
         throw new NotSupportedException("rename site");
+    }
+
+    /**
+     * Pindah kantor pusat (HO) company produk dari site {@code request.fromSiteId} ke {@code request.toSiteId}. Hanya
+     * aplikasi yang memiliki company produk lintas site (ERP, HR). Wajib idempoten dan dua arah: HO sudah di site tujuan
+     * = {@link ProvisionHeadOfficeResult#ALREADY_DONE}; batal dikirim dengan from / to ditukar. Dipanggil saat company
+     * produk READ_ONLY. Library sudah memastikan from_tenant_id / to_tenant_id cocok dengan registry. Bawaan: 404
+     * NOT_IMPLEMENTED (oniv-account menahan pindah HO untuk aplikasi itu).
+     */
+    default ProvisionHeadOfficeResult headOfficeMoved(DataSource dataSource, RoutedTenant tenant, ProvisionHeadOfficeRequest request) {
+        throw new NotSupportedException("head office");
     }
 
     default void siteStatus(DataSource dataSource, RoutedTenant tenant, String siteId, String status, String reason) {
