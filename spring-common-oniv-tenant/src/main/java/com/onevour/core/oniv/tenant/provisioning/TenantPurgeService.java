@@ -3,6 +3,7 @@ package com.onevour.core.oniv.tenant.provisioning;
 import com.onevour.core.oniv.tenant.DatabasePlacement;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantContext;
+import com.onevour.core.oniv.tenant.export.TenantExportService;
 import com.onevour.core.oniv.tenant.Tier;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.TenantPools;
@@ -80,6 +81,9 @@ public class TenantPurgeService {
     private final ExecutorService executor;
     /** arsip sebelum hapus; null = tanpa arsip */
     private final TenantArchiver archiver;
+
+    /** ekspor pelanggan ikut dihapus saat purge (null = ekspor tidak aktif) */
+    private volatile TenantExportService exports;
     /** prod: purge ditolak bila arsip tidak aktif */
     private final boolean archiveRequired;
     private final Duration syncWait;
@@ -240,6 +244,7 @@ public class TenantPurgeService {
         if (own && !creator.exists(placement)) {
             log.info("purge {}: database {} sudah tidak ada", tenantKey, placement.poolKey());
             if (files != null) files.release(tenantKey, archiveId, clock.millis());
+            deleteExports(tenantKey);
             seeder.purged(tenant);
             return already(tenantKey, ProvisionPurgeResult.DROP_DATABASE, started);
         }
@@ -278,6 +283,7 @@ public class TenantPurgeService {
         // ** file baru boleh dihapus worker setelah baris tenant pasti terhapus
         if (files != null) files.release(tenantKey, archive, clock.millis());
         if (afterRows != null) afterRows.run();
+        deleteExports(tenantKey);
         seeder.purged(tenant);
         ProvisionPurgeResult result = result(tenantKey, ProvisionPurgeResult.PURGED, mode,
                 owner == null ? deleted : jobs.tables(tenantKey), started);
@@ -287,6 +293,20 @@ public class TenantPurgeService {
         log.info("tenant {} dihapus permanen ({}): {} baris, {} file masuk antrean hapus, arsip {}, alasan {}", tenantKey, mode,
                 result.getRows(), queued, archive, reason);
         return result;
+    }
+
+    public void setExports(TenantExportService exports) {
+        this.exports = exports;
+    }
+
+    /** tidak ada salinan data pelanggan setelah purge selain arsip Oniv; gagal = purge FAILED dan diulang */
+    private void deleteExports(String tenantKey) {
+        if (exports == null) return;
+        try {
+            exports.deleteAll(tenantKey);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("ekspor tenant " + tenantKey + " gagal dihapus: " + e.getMessage(), e);
+        }
     }
 
     private boolean ready(String archiveId) {

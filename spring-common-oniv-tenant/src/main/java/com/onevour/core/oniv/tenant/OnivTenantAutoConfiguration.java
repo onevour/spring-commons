@@ -26,6 +26,11 @@ import com.onevour.core.oniv.tenant.archive.ArchiveStore;
 import com.onevour.core.oniv.tenant.archive.LocalArchiveStorage;
 import com.onevour.core.oniv.tenant.archive.TenantArchiveStorage;
 import com.onevour.core.oniv.tenant.archive.TenantArchiver;
+import com.onevour.core.oniv.tenant.export.ExportStore;
+import com.onevour.core.oniv.tenant.export.LocalExportStorage;
+import com.onevour.core.oniv.tenant.export.TenantExportService;
+import com.onevour.core.oniv.tenant.export.TenantExportStorage;
+import com.onevour.core.oniv.tenant.export.TenantExporter;
 import com.onevour.core.oniv.tenant.archive.VaultTransitArchiveKeys;
 import com.onevour.core.oniv.tenant.move.TenantTables;
 import com.onevour.core.oniv.tenant.move.MovePurpose;
@@ -257,6 +262,56 @@ public class OnivTenantAutoConfiguration {
     }
 
     /**
+     * ekspor data tenant untuk pelanggan (2.7.0). Tempat file = bean {@link TenantExportStorage} aplikasi (bucket ekspor),
+     * atau folder onevour.tenant.export.local-dir, atau (selain profil prod) folder sementara sistem. Prod tanpa keduanya =
+     * ekspor 404 NOT_IMPLEMENTED. Mati dengan onevour.tenant.export.enabled=false.
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnWebApplication
+    @ConditionalOnBean({TenantSchema.class, TenantSeeder.class})
+    @ConditionalOnProperty(prefix = "onevour.tenant.export", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public static class Export {
+
+        @Bean
+        public ExportStore tenantExportStore(HikariDataSource mainDataSource) {
+            return new ExportStore(mainDataSource);
+        }
+
+        @Bean(destroyMethod = "shutdownNow")
+        public ExecutorService tenantExportExecutor() {
+            return Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "tenant-export");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+
+        @Bean
+        public TenantExportService tenantExportService(TenantRouting routing, TenantSeeder seeder, ObjectProvider<TenantDataMover> mover,
+                                                       TenantDatabaseProperties properties, ExportStore tenantExportStore,
+                                                       ExecutorService tenantExportExecutor, ObjectProvider<TenantExportStorage> storage,
+                                                       ObjectProvider<TenantFileStore> files, ObjectProvider<TenantPurgeService> purges,
+                                                       Environment environment) {
+            TenantDataMover dataMover = mover.getIfAvailable(() -> new TenantDataMover() {
+            });
+            TenantExportStorage exportStorage = storage.getIfAvailable(() -> {
+                String localDir = environment.getProperty("onevour.tenant.export.local-dir");
+                if (localDir != null && !localDir.trim().isEmpty()) return new LocalExportStorage(java.nio.file.Paths.get(localDir.trim()));
+                if (environment.acceptsProfiles(Profiles.of("prod"))) return null;
+                return new LocalExportStorage(java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"), "oniv-exports"));
+            });
+            if (exportStorage == null) log.warn("ekspor tenant tidak aktif: tidak ada TenantExportStorage atau onevour.tenant.export.local-dir");
+            String application = environment.getProperty("onevour.registry.application", "app");
+            TenantExporter exporter = exportStorage == null ? null
+                    : new TenantExporter(properties.getEngine().getDialect(), dataMover, exportStorage, application, Clock.systemUTC());
+            TenantExportService service = new TenantExportService(routing, seeder, exporter, tenantExportStore, tenantExportExecutor,
+                    files.getIfAvailable(), Clock.systemUTC());
+            purges.ifAvailable(p -> p.setExports(service));
+            return service;
+        }
+    }
+
+    /**
      * arsip tenant sebelum purge (wajib di prod): aktif bila onevour.tenant.archive.enabled=true. Storage = bean
      * {@link TenantArchiveStorage} aplikasi (bucket arsip) atau folder onevour.tenant.archive.local-dir; kunci = bean
      * {@link ArchiveKeys} atau Vault transit (onevour.tenant.archive.transit-mount / transit-key, baku transit /
@@ -378,13 +433,14 @@ public class OnivTenantAutoConfiguration {
                                                              TenantProvisioningService service, TenantMoveService moves,
                                                              TenantPurgeService purges,
                                                              ObjectProvider<TenantSizeService> sizes,
-                                                             ObjectProvider<TenantArchiveRestoreService> restores) {
+                                                             ObjectProvider<TenantArchiveRestoreService> restores,
+                                                             ObjectProvider<TenantExportService> exports) {
             if (ProvisioningPath.mappingFor(contextPath) == null) {
                 throw new IllegalStateException("server.servlet.context-path harus kosong atau /api supaya provisioning di "
                         + ProvisioningPath.URL + " (sekarang '" + contextPath + "')");
             }
             return new ProvisioningController(new ProvisioningKeyGuard(key), service, moves, purges, sizes.getIfAvailable(),
-                    restores.getIfAvailable());
+                    restores.getIfAvailable(), exports.getIfAvailable());
         }
     }
 

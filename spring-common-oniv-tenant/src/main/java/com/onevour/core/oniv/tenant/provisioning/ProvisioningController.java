@@ -29,6 +29,14 @@ import com.onevour.core.oniv.tenant.provisioning.payload.TenantStatusResult;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import com.onevour.core.oniv.tenant.export.TenantExportService;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionExportRequest;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionExportResult;
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
+import java.io.IOException;
+import java.io.InputStream;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -59,6 +67,8 @@ public class ProvisioningController {
     private final TenantSizeService sizes;
     /** null = arsip tidak aktif (pulihkan 501) */
     private final TenantArchiveRestoreService restores;
+    /** null = ekspor tidak aktif (404 NOT_IMPLEMENTED) */
+    private final TenantExportService exports;
 
     public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves,
                                   TenantPurgeService purges) {
@@ -67,6 +77,13 @@ public class ProvisioningController {
 
     public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves,
                                   TenantPurgeService purges, TenantSizeService sizes, TenantArchiveRestoreService restores) {
+        this(guard, service, moves, purges, sizes, restores, null);
+    }
+
+    public ProvisioningController(ProvisioningKeyGuard guard, TenantProvisioningService service, TenantMoveService moves,
+                                  TenantPurgeService purges, TenantSizeService sizes, TenantArchiveRestoreService restores,
+                                  TenantExportService exports) {
+        this.exports = exports;
         this.guard = guard;
         this.service = service;
         this.moves = moves;
@@ -226,6 +243,57 @@ public class ProvisioningController {
                                                 @PathVariable("id") String id, @RequestBody ProvisionHeadOfficeRequest request) {
         guard.check(key);
         return service.headOffice(id, request);
+    }
+
+    /**
+     * ekspor data tenant untuk pelanggan (ZIP CSV + file); {id} = tenant key aplikasi. 202 = berjalan di belakang, oniv
+     * membaca status lewat GET sampai READY / FAILED. Lihat {@link TenantExportService}.
+     */
+    @PostMapping("/tenants/{id}/exports")
+    public ResponseEntity<ProvisionExportResult> export(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                                        @PathVariable("id") String id, @RequestBody ProvisionExportRequest request) {
+        guard.check(key);
+        ProvisionExportResult result = exports().start(id, request);
+        if (ProvisionExportResult.RUNNING.equals(result.getStatus())) return ResponseEntity.accepted().body(result);
+        return ResponseEntity.ok(result);
+    }
+
+    @GetMapping("/tenants/{id}/exports/{exportId}")
+    public ProvisionExportResult exportStatus(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                              @PathVariable("id") String id, @PathVariable("exportId") String exportId) {
+        guard.check(key);
+        return exports().status(id, exportId);
+    }
+
+    /** isi ZIP ekspor READY (dialirkan oniv-account ke pelanggan lewat tautan rahasia) */
+    @GetMapping(value = "/tenants/{id}/exports/{exportId}/file", produces = "application/zip")
+    public ResponseEntity<StreamingResponseBody> exportFile(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                                            @PathVariable("id") String id, @PathVariable("exportId") String exportId)
+            throws IOException {
+        guard.check(key);
+        InputStream in = exports().open(id, exportId);
+        StreamingResponseBody body = out -> {
+            try (InputStream source = in) {
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = source.read(buffer)) >= 0) out.write(buffer, 0, read);
+            }
+        };
+        return ResponseEntity.ok().contentType(MediaType.parseMediaType("application/zip"))
+                .header("Content-Disposition", "attachment; filename=\"" + id + "-" + exportId + ".zip\"").body(body);
+    }
+
+    @DeleteMapping("/tenants/{id}/exports/{exportId}")
+    public ResponseEntity<Void> deleteExport(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
+                                             @PathVariable("id") String id, @PathVariable("exportId") String exportId) throws IOException {
+        guard.check(key);
+        exports().delete(id, exportId);
+        return ResponseEntity.noContent().build();
+    }
+
+    private TenantExportService exports() {
+        if (exports == null) throw new NotSupportedException("export");
+        return exports;
     }
 
     @PutMapping("/tenants/{id}/sites/{siteId}")

@@ -1,0 +1,27 @@
+package com.onevour.core.oniv.tenant.provisioning.payload;
+
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.annotation.JsonNaming;
+import lombok.Data;
+
+/** jawaban POST / GET /tenants/{id}/exports/{export_id} */
+@Data
+@JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+public class ProvisionExportResult {
+
+    public static final String RUNNING = "RUNNING";
+    public static final String READY = "READY";
+    public static final String FAILED = "FAILED";
+
+    private String exportId;
+    /** RUNNING, READY (file bisa diunduh lewat GET .../file), FAILED (error; POST lagi = ulang) */
+    private String status;
+    private Long rows;
+    private Integer tables;
+    private Integer files;
+    /** ukuran ZIP (byte) */
+    private Long sizeBytes;
+    private String error;
+    private Long startedAt;
+    private Long finishedAt;
+}

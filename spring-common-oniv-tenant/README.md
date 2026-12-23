@@ -285,6 +285,10 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | POST | `/tenants/{id}/move/cutover` | (2.6.0) 202; pindah online yang `READY`, setelah oniv mencatat `MOVING` |
 | POST | `/tenants/{id}/placement/evict` | 204; baca ulang tenant dari registry |
 | POST | `/tenants/{id}/head-office` | pindah kantor pusat company produk (sejak 2.7.0): body `{move_id, from_tenant_id, to_tenant_id, from_site_id, to_site_id, reason}`, jawab `200 {status: DONE \| ALREADY_DONE}`. Registry `oniv_tenant_id` harus from atau to (selain itu 409 `TENANT_MISMATCH`). Hook `TenantSeeder.headOfficeMoved`, idempoten dan dua arah (batal = from / to ditukar). Tanpa hook: 404 `NOT_IMPLEMENTED` |
+| POST | `/tenants/{id}/exports` | ekspor data tenant untuk pelanggan (sejak 2.7.0): body `{export_id, oniv_tenant_id}`, jawab `202 {status: RUNNING}` lalu dikerjakan di belakang; `200` bila sudah `READY`. Idempoten per `export_id`. Hook `TenantSeeder.exportExcluded()` (tabel / kolom rahasia) wajib; tanpa hook 404 `NOT_IMPLEMENTED` |
+| GET | `/tenants/{id}/exports/{export_id}` | status ekspor: `RUNNING`, `READY` (`rows`, `tables`, `files`, `size_bytes`), `FAILED` (`error`; POST lagi = ulang) |
+| GET | `/tenants/{id}/exports/{export_id}/file` | isi ZIP (`application/zip`): `tables/NNN-<tabel>.csv` (UTF-8 BOM, CRLF), `files/<store>/<key>`, `manifest.json` |
+| DELETE | `/tenants/{id}/exports/{export_id}` | hapus ZIP + catatan; purge tenant menghapus semua ekspornya |
 | POST | `/tenants/{tenantKey}/purge` | (2.4.0) 200 `{tenant_key, status, mode, tables, rows, duration_ms}`; body `{oniv_tenant_id, reason}`. Lihat [Purge](#purge-240) |
 | POST | `/tenants/{id}/sites` | 200 `{site_id, login_url}` |
 | PUT | `/tenants/{id}/sites/{siteId}` | 204 |
@@ -536,3 +540,15 @@ Tenant punya file tetapi aplikasi tidak punya `TenantFileStore` = purge `501` se
 di tengah meninggalkan `WAITING` yang tidak pernah dihapus worker; purge ulang (termasuk jawaban `ALREADY_PURGED`)
 melepasnya. Worker mencatat jumlah per status di log bila berubah. DDL sama untuk PostgreSQL dan MariaDB 10.6+.
 
+
+## Ekspor data pelanggan (2.7.0)
+
+- Baris yang diekspor = baris purge (`TenantDataMover.tables(.., PURGE)`), dibaca per 10.000 baris urut primary key.
+  Tenant aktif tetap berjalan; tabel dibaca bergantian, jadi data yang berubah selama ekspor bisa tidak konsisten antar
+  tabel (dicatat di `manifest.json`).
+- Aplikasi wajib menyebut rahasia: `exportExcluded()` mengembalikan `ExportExclusions.none().table("sesi").columns("users", "password", "mfa_secret")`.
+- File lampiran ikut bila aplikasi punya `TenantFileStore.open` (daftar dari `purgeFiles`); yang tidak terbaca dicatat
+  di `manifest.json` `files.missing`.
+- Tempat file: bean `TenantExportStorage` (bucket ekspor, prod), atau `onevour.tenant.export.local-dir`, atau (selain
+  profil `prod`) `${java.io.tmpdir}/oniv-exports`. Prod tanpa keduanya: 404 `NOT_IMPLEMENTED`. Matikan:
+  `onevour.tenant.export.enabled=false`. Catatan di tabel `oniv_tenant_export` (database utama).

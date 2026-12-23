@@ -1,6 +1,7 @@
 package com.onevour.core.oniv.tenant.provisioning;
 
 import com.onevour.core.oniv.tenant.central.OnivManaged;
+import com.onevour.core.oniv.tenant.export.ExportExclusions;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionCodesRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionHeadOfficeRequest;
@@ -155,6 +156,15 @@ public interface TenantSeeder {
      */
     default ProvisionHeadOfficeResult headOfficeMoved(DataSource dataSource, RoutedTenant tenant, ProvisionHeadOfficeRequest request) {
         throw new NotSupportedException("head office");
+    }
+
+    /**
+     * Tabel / kolom rahasia yang tidak boleh ikut ekspor pelanggan (hash kata sandi, token, sesi, kunci API, rahasia
+     * MFA). {@link ExportExclusions#none()} bila aplikasi tidak menyimpan rahasia. Bawaan: 404 NOT_IMPLEMENTED, supaya
+     * tidak ada ekspor diam-diam berisi rahasia sebelum aplikasi menyebutnya.
+     */
+    default ExportExclusions exportExcluded() {
+        throw new NotSupportedException("export");
     }
 
     default void siteStatus(DataSource dataSource, RoutedTenant tenant, String siteId, String status, String reason) {
