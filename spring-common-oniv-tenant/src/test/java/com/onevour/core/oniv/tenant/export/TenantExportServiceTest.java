@@ -191,6 +191,149 @@ class TenantExportServiceTest {
         assertThat(folder.resolve("exports/HR/7/exp-7-000201.zip")).doesNotExist();
     }
 
+    @Test
+    void shouldSplitLargeExportIntoPartsThatEachOpenAsZipWithManifestInLastPart() throws Exception {
+        // Arrange: 20.000 baris, batas part dari oniv 32 KB
+        DataSource big = TenantExporterTest.database();
+        TenantExporterTest.schema(big);
+        TenantExporterTest.fill(big, 9L, 20_000);
+        when(routing.dataSource(any(RoutedTenant.class))).thenReturn(big);
+        when(routing.evict("9")).thenReturn(Optional.of(TenantExporterTest.tenant("9")));
+        ProvisionExportRequest r = request("exp-9-000301");
+        r.setPartBytes(32_768L);
+
+        // Act
+        ProvisionExportResult result = service.start("9", r);
+
+        // Assert: tiap part ZIP utuh (bisa dibuka sendiri), baris tidak hilang / ganda, manifest di part terakhir
+        assertThat(result.getStatus()).isEqualTo(ProvisionExportResult.READY);
+        assertThat(result.getParts()).isGreaterThan(1);
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        int rows = 0;
+        java.util.Map<String, String> last = null;
+        for (int part = 1; part <= result.getParts(); part++) {
+            byte[] bytes;
+            try (InputStream in = service.storage().open(service.partKey("9", "exp-9-000301", part))) {
+                bytes = in.readAllBytes();
+            }
+            // ** deflater menahan sebagian data terkompresi: part bisa lewat batas sedikit, tidak berlipat
+            assertThat((long) bytes.length).isLessThanOrEqualTo(32_768L + 65_536L);
+            last = TenantExporterTest.unzip(bytes);
+            for (java.util.Map.Entry<String, String> entry : last.entrySet()) {
+                if (!entry.getKey().matches("tables/001-parent(-\\d+)?\\.csv")) continue;
+                String[] lines = entry.getValue().split("\\r?\\n");
+                assertThat(lines[0]).endsWith("id,company_id,name,amount,active,photo");
+                for (int i = 1; i < lines.length; i++) {
+                    rows++;
+                    ids.add(lines[i].substring(0, lines[i].indexOf(',')));
+                }
+            }
+        }
+        assertThat(rows).isEqualTo(20_000);
+        assertThat(ids).hasSize(20_000);
+        assertThat(last).containsKey("manifest.json");
+        assertThat(last.get("manifest.json")).contains("\"parts\"");
+        // ** nama part tidak bisa sama dengan ekspor lain (export_id tanpa titik)
+        assertThat(service.partKey("9", "exp-9-000301", 2)).isEqualTo("exports/HR/9/exp-9-000301.part2.zip");
+        assertThatThrownBy(() -> service.partKey("9", "exp-9-000301", result.getParts() + 1)).hasMessageContaining("tidak punya part");
+
+        // ** hapus = semua part hilang
+        service.delete("9", "exp-9-000301");
+        try (java.util.stream.Stream<Path> files = Files.walk(folder)) {
+            assertThat(files.filter(Files::isRegularFile).filter(f -> f.getFileName().toString().startsWith("exp-9-000301"))).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldFailWithoutRetryWhenStorageHasNoSpaceForTheEstimate() throws Exception {
+        // Arrange: perkiraan 1 GB, ruang kosong 10 MB
+        LocalExportStorage full = new LocalExportStorage(folder) {
+            @Override
+            public long usableBytes() {
+                return 10L * 1024 * 1024;
+            }
+        };
+        TenantExportService limited = new TenantExportService(routing, seeder,
+                new TenantExporter(TenantExporterTest.H2, mover, full, "HR", clock), new ExportStore(main), executor, null, clock);
+        limited.setSizes(size(1024L * 1024 * 1024));
+
+        // Act
+        ProvisionExportResult result = limited.start("7", request("exp-7-000401"));
+
+        // Assert: oniv tidak mengulang otomatis; gagal biasa tetap boleh diulang
+        assertThat(result.getStatus()).isEqualTo(ProvisionExportResult.FAILED);
+        assertThat(result.getError()).startsWith(ExportNoSpaceException.CODE);
+        assertThat(result.getRetryable()).isFalse();
+        assertThat(ProvisionExportResult.retryable("ekspor gagal: koneksi putus")).isTrue();
+        assertThat(ProvisionExportResult.retryable(ExportTooLargeException.CODE + ": 3 GB")).isFalse();
+    }
+
+    @Test
+    void shouldStopExportThatRunsPastMaxDurationAndLeaveNoFile() throws Exception {
+        // Arrange: jam maju 1 menit tiap dibaca, batas 2 menit
+        DataSource big = TenantExporterTest.database();
+        TenantExporterTest.schema(big);
+        TenantExporterTest.fill(big, 9L, 25_000);
+        when(routing.dataSource(any(RoutedTenant.class))).thenReturn(big);
+        when(routing.evict("9")).thenReturn(Optional.of(TenantExporterTest.tenant("9")));
+        Clock moving = new Clock() {
+            private long now = clock.millis();
+
+            @Override
+            public java.time.ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public synchronized Instant instant() {
+                now += 60_000;
+                return Instant.ofEpochMilli(now);
+            }
+        };
+        TenantExportService slow = new TenantExportService(routing, seeder,
+                new TenantExporter(TenantExporterTest.H2, mover, new LocalExportStorage(folder), "HR", moving), new ExportStore(main), executor, null, moving);
+        slow.setMaxDuration(Duration.ofMinutes(2));
+
+        // Act
+        ProvisionExportResult result = slow.start("9", request("exp-9-000501"));
+
+        // Assert
+        assertThat(result.getStatus()).isEqualTo(ProvisionExportResult.FAILED);
+        assertThat(result.getError()).startsWith(ExportTimeoutException.CODE);
+        assertThat(result.getRetryable()).isFalse();
+        assertThat(folder.resolve("exports/HR/9/exp-9-000501.zip")).doesNotExist();
+    }
+
+    @Test
+    void shouldRunSmallExportBeforeOlderLargeOneButNotPastTheAgingLimit() {
+        // Arrange: besar (10 GB) masuk lebih dulu, kecil (1 MB) 1 menit kemudian; batas tunda 1 jam
+        ExportStore store = new ExportStore(main);
+        long t0 = clock.millis();
+        store.enqueue("exp-1-big00001", "1", "01A", t0, null, null, 10L * 1024 * 1024 * 1024);
+        store.enqueue("exp-2-small0001", "2", "01B", t0 + 60_000, null, null, 1024L * 1024);
+
+        // Act + Assert: kecil lebih dulu
+        assertThat(store.claimNext("r1", t0 + 120_000)).map(ExportStore.Export::getExportId).contains("exp-2-small0001");
+        store.failed("exp-2-small0001", "selesai", t0 + 130_000);
+
+        // ** kecil yang datang 2 jam setelah yang besar tidak menyalip lagi (besar sudah menunggu melewati batas tunda)
+        store.enqueue("exp-3-small0002", "3", "01C", t0 + Duration.ofHours(2).toMillis(), null, null, 1024L);
+        assertThat(store.claimNext("r1", t0 + Duration.ofHours(2).toMillis())).map(ExportStore.Export::getExportId).contains("exp-1-big00001");
+    }
+
+    private static com.onevour.core.oniv.tenant.provisioning.TenantSizeService size(long bytes) {
+        com.onevour.core.oniv.tenant.provisioning.TenantSizeService sizes = mock(com.onevour.core.oniv.tenant.provisioning.TenantSizeService.class);
+        com.onevour.core.oniv.tenant.provisioning.payload.TenantSizeResult result = new com.onevour.core.oniv.tenant.provisioning.payload.TenantSizeResult();
+        result.setBytes(bytes);
+        when(sizes.size(any())).thenReturn(result);
+        return sizes;
+    }
+
     private static ProvisionExportRequest request(String id) {
         ProvisionExportRequest r = new ProvisionExportRequest();
         r.setExportId(id);

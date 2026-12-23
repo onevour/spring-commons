@@ -153,10 +153,18 @@ public class TenantExporter {
         return part(tenantKey, exportId, 1);
     }
 
-    /** key part ke-n (1 = {@code <id>.zip}, berikutnya {@code <id>-n.zip}) */
+    /**
+     * key part ke-n (1 = {@code <id>.zip}, berikutnya {@code <id>.part<n>.zip}). Titik tidak boleh di export_id, jadi
+     * part ekspor satu tidak pernah sama dengan file ekspor lain (mis. {@code abc-2.zip} milik export_id {@code abc-2}).
+     */
     public String part(String tenantKey, String exportId, int part) {
+        return prefix(tenantKey) + "/" + file(exportId, part);
+    }
+
+    /** nama file part ke-n */
+    public static String file(String exportId, int part) {
         if (part < 1) throw new IllegalArgumentException("part mulai dari 1");
-        return prefix(tenantKey) + "/" + exportId + (part == 1 ? "" : "-" + part) + ".zip";
+        return exportId + (part == 1 ? "" : ".part" + part) + ".zip";
     }
 
     /** semua key part ekspor */
@@ -252,7 +260,7 @@ public class TenantExporter {
             for (int i = 1; i <= zip.part; i++) {
                 Map<String, Object> each = new LinkedHashMap<>();
                 each.put("part", i);
-                each.put("file", exportId + (i == 1 ? "" : "-" + i) + ".zip");
+                each.put("file", file(exportId, i));
                 partList.add(each);
             }
             zip.out().putNextEntry(new ZipEntry("manifest.json"));

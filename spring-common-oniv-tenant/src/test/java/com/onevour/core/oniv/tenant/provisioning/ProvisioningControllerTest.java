@@ -53,6 +53,41 @@ class ProvisioningControllerTest {
     }
 
     @Test
+    void shouldServeExportPartWithRangeForResumeAndLinkOnlyWhenStorageHasOne(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder)
+            throws Exception {
+        // Arrange: part 2 (100 byte) di folder lokal
+        com.onevour.core.oniv.tenant.export.TenantExportService exports = mock(com.onevour.core.oniv.tenant.export.TenantExportService.class);
+        com.onevour.core.oniv.tenant.export.LocalExportStorage storage = new com.onevour.core.oniv.tenant.export.LocalExportStorage(folder);
+        byte[] bytes = new byte[100];
+        for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) i;
+        try (java.io.OutputStream out = storage.create("exports/HR/7/exp-7-000001.part2.zip")) {
+            out.write(bytes);
+        }
+        when(exports.partKey("7", "exp-7-000001", 2)).thenReturn("exports/HR/7/exp-7-000001.part2.zip");
+        when(exports.storage()).thenReturn(storage);
+        when(exports.link(any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any())).thenReturn(java.util.Optional.empty());
+        MockMvc withExports = MockMvcBuilders.standaloneSetup(new ProvisioningController(new ProvisioningKeyGuard(KEY), service, moves, purges,
+                null, null, exports)).build();
+
+        // Act + Assert: unduhan lanjut dari byte 60 (206), langsung (bukan async, tidak terpotong timeout 30 detik)
+        org.springframework.test.web.servlet.MvcResult part = withExports.perform(get("/api/internal/provisioning/tenants/7/exports/exp-7-000001/file")
+                        .param("part", "2").header(ProvisioningKeyGuard.HEADER, KEY).header("Range", "bytes=60-"))
+                .andExpect(status().isPartialContent())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Content-Range", "bytes 60-99/100"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Content-Disposition",
+                        "attachment; filename=\"7-exp-7-000001.part2.zip\""))
+                .andReturn();
+        org.assertj.core.api.Assertions.assertThat(part.getRequest().isAsyncStarted()).isFalse();
+        org.assertj.core.api.Assertions.assertThat(part.getResponse().getContentAsByteArray()).isEqualTo(java.util.Arrays.copyOfRange(bytes, 60, 100));
+
+        // ** folder lokal tidak punya tautan langsung: 404 NOT_IMPLEMENTED, oniv memakai .../file
+        withExports.perform(get("/api/internal/provisioning/tenants/7/exports/exp-7-000001/link").param("part", "2")
+                        .header(ProvisioningKeyGuard.HEADER, KEY))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value(NotSupportedException.ERROR));
+    }
+
+    @Test
     void shouldRefuseWrongKey() throws Exception {
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/resume").header(ProvisioningKeyGuard.HEADER, "wrong"))
                 .andExpect(status().isForbidden())

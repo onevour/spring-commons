@@ -173,6 +173,28 @@ class TenantExporterTest {
         assertThat(out.toString()).isEqualTo("a,\"b,c\",\"d\"\"e\",,\"f\rg\"\r\n");
     }
 
+    @Test
+    void shouldKeepHeartbeatGoingWhileReadingLargeTableWithoutPrimaryKey() throws Exception {
+        // Arrange: hanya tabel note (tanpa primary key, dibaca satu cursor) dengan 25.000 baris
+        schema(source);
+        fill(source, 7L, 25_000);
+        TenantDataMover noteOnly = new TenantDataMover() {
+            @Override
+            public List<TenantTable> tables(Connection connection, RoutedTenant tenant, MovePurpose purpose) {
+                return Arrays.asList(TenantTable.rows("note", "\"company_id\" = ?", 7L));
+            }
+        };
+        int[] heartbeats = {0};
+
+        // Act
+        TenantExporter.Result result = new TenantExporter(H2, noteOnly, new LocalExportStorage(folder), "ERP", clock)
+                .export(source, tenant("7"), "exp-0001-nopk", excluded, null, null, () -> heartbeats[0]++);
+
+        // Assert: tiap 10.000 baris (pelari lain tidak menganggap ekspor ini mati di tengah tabel besar)
+        assertThat(result.getRows()).isEqualTo(25_000L);
+        assertThat(heartbeats[0]).isGreaterThanOrEqualTo(2);
+    }
+
     private TenantExporter exporter() {
         return new TenantExporter(H2, mover, new LocalExportStorage(folder), "ERP", clock);
     }

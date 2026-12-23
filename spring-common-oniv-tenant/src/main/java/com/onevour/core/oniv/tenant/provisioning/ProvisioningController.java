@@ -280,7 +280,7 @@ public class ProvisioningController {
         String storageKey = service.partKey(id, exportId, part);
         com.onevour.core.oniv.tenant.export.TenantExportStorage storage = service.storage();
         long size = storage.size(storageKey);
-        String filename = id + "-" + exportId + (part == 1 ? "" : "-" + part) + ".zip";
+        String filename = id + "-" + com.onevour.core.oniv.tenant.export.TenantExporter.file(exportId, part);
         org.springframework.core.io.Resource body = size >= 0 ? new ExportPartResource(storage, storageKey, size, filename)
                 : new org.springframework.core.io.InputStreamResource(storage.open(storageKey));
         return ResponseEntity.ok().contentType(MediaType.parseMediaType("application/zip"))
@@ -300,7 +300,7 @@ public class ProvisioningController {
                                           @org.springframework.web.bind.annotation.RequestParam(value = "filename", required = false) String filename) {
         guard.check(key);
         java.time.Duration ttl = java.time.Duration.ofSeconds(Math.max(30, Math.min(ttlSeconds, 3600)));
-        String name = filename == null || !filename.matches("[A-Za-z0-9._-]{1,120}") ? id + "-" + exportId + "-" + part + ".zip" : filename;
+        String name = filename == null || !filename.matches("[A-Za-z0-9._-]{1,120}") ? id + "-" + com.onevour.core.oniv.tenant.export.TenantExporter.file(exportId, part) : filename;
         java.net.URI url = exports().link(id, exportId, part, ttl, name).orElseThrow(() -> new NotSupportedException("export link"));
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("url", url.toString());
