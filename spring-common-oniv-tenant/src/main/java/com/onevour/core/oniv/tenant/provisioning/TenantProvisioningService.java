@@ -211,9 +211,10 @@ public class TenantProvisioningService {
         return TenantContext.callProvisioning(tenant.getTenantKey(), () -> seeder.createUser(routing.dataSource(tenant), tenant, request));
     }
 
-    public void userActive(String id, String accountId, boolean active) {
+    /** siteId null = seluruh tenant (oniv lama) */
+    public void userActive(String id, String accountId, String siteId, boolean active) {
         RoutedTenant tenant = writable(require(id));
-        within(tenant, () -> seeder.userActive(routing.dataSource(tenant), tenant, accountId, active));
+        within(tenant, () -> seeder.userActive(routing.dataSource(tenant), tenant, accountId, siteId, active));
     }
 
     /** MOVE_USER: akun lama di path; body wajib account_id baru yang berbeda */

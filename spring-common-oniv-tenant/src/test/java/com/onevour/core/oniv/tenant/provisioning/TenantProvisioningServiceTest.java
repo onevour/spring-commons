@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -208,6 +209,36 @@ class TenantProvisioningServiceTest {
         verify(seeder).statusChanged(dataSource, routed, "READ_ONLY");
         request.setMode("DELETED");
         assertThat(catchThrowableOfType(() -> service.suspend("4-A", request), TenantDatabaseException.class).getStatus()).isEqualTo(400);
+    }
+
+    @Test
+    void shouldPassTheSiteToTheSeederWhenUserAccessChanges() {
+        // Arrange
+        RegistryTenant registered = new RegistryTenant();
+        registered.setTenantKey("4-A");
+        RoutedTenant routed = new RoutedTenant(registered, null);
+        when(routing.find("4-A")).thenReturn(Optional.of(routed));
+        when(routing.dataSource(routed)).thenReturn(dataSource);
+
+        // Act
+        service.userActive("4-A", "acc-1", "site-HO", false);
+
+        // Assert
+        verify(seeder).userActive(dataSource, routed, "acc-1", "site-HO", false);
+    }
+
+    @Test
+    void shouldCallTheOldHookWhenApplicationDoesNotKnowSites() {
+        // Arrange
+        RoutedTenant routed = new RoutedTenant(new RegistryTenant(), null);
+        TenantSeeder old = mock(TenantSeeder.class);
+        doCallRealMethod().when(old).userActive(dataSource, routed, "acc-1", "site-HO", true);
+
+        // Act
+        old.userActive(dataSource, routed, "acc-1", "site-HO", true);
+
+        // Assert
+        verify(old).userActive(dataSource, routed, "acc-1", true);
     }
 
     @Test

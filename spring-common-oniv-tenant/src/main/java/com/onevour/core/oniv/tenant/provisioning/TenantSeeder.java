@@ -180,6 +180,14 @@ public interface TenantSeeder {
     }
 
     /**
+     * Akses akun di satu site. Aplikasi yang tenant-nya memuat beberapa site wajib mengganti method ini supaya site lain
+     * tidak ikut berubah; [siteId] null = seluruh tenant. Bawaan mengabaikan [siteId], cukup untuk satu tenant per site.
+     */
+    default void userActive(DataSource dataSource, RoutedTenant tenant, String accountId, String siteId, boolean active) {
+        userActive(dataSource, tenant, accountId, active);
+    }
+
+    /**
      * MOVE_USER (2.6.0): akun MANAGED pindah site, oniv membuat akun baru. Tautkan user / karyawan / salesman / driver
      * {@code previousAccountId} ke {@code request.accountId} di site baru, pindahkan atau tolak approval tertunda milik
      * user lama. Idempoten terhadap (previousAccountId, accountId). Bawaan: 501, oniv-account menjalankan fallback

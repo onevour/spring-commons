@@ -95,9 +95,31 @@ class ProvisioningControllerTest {
     }
 
     @Test
+    void shouldPassTheSiteOfTheUserWhenOnivSendsOne() throws Exception {
+        for (String action : new String[]{"deactivate", "activate"}) {
+            mvc.perform(post("/api/internal/provisioning/tenants/4/users/acc-1/" + action).header(ProvisioningKeyGuard.HEADER, KEY)
+                    .contentType(MediaType.APPLICATION_JSON).content("{\"site_id\":\"BDG\"}")).andExpect(status().isNoContent());
+        }
+
+        verify(service).userActive("4", "acc-1", "BDG", false);
+        verify(service).userActive("4", "acc-1", "BDG", true);
+    }
+
+    @Test
+    void shouldCoverTheWholeTenantWhenOnivSendsNoSite() throws Exception {
+        mvc.perform(post("/api/internal/provisioning/tenants/4/users/acc-1/deactivate").header(ProvisioningKeyGuard.HEADER, KEY))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/internal/provisioning/tenants/4/users/acc-1/activate").header(ProvisioningKeyGuard.HEADER, KEY)
+                .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isNoContent());
+
+        verify(service).userActive("4", "acc-1", null, false);
+        verify(service).userActive("4", "acc-1", null, true);
+    }
+
+    @Test
     void shouldAnswer404NotImplementedWhenAppDoesNotSupportFeature() throws Exception {
         // Arrange
-        doThrow(new NotSupportedException("users")).when(service).userActive("4-A", "acc-1", false);
+        doThrow(new NotSupportedException("users")).when(service).userActive("4-A", "acc-1", null, false);
 
         // Act + Assert
         mvc.perform(post("/api/internal/provisioning/tenants/4-A/users/acc-1/deactivate").header(ProvisioningKeyGuard.HEADER, KEY))

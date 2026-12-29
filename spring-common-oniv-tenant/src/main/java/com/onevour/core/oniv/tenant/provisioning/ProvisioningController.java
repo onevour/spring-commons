@@ -32,6 +32,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import com.onevour.core.oniv.tenant.export.TenantExportService;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionExportRequest;
 import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionExportResult;
+import com.onevour.core.oniv.tenant.provisioning.payload.ProvisionUserActiveRequest;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
@@ -434,18 +435,24 @@ public class ProvisioningController {
 
     @PostMapping("/tenants/{id}/users/{accountId}/deactivate")
     public ResponseEntity<Void> deactivateUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
-                                               @PathVariable("id") String id, @PathVariable("accountId") String accountId) {
+                                               @PathVariable("id") String id, @PathVariable("accountId") String accountId,
+                                               @RequestBody(required = false) ProvisionUserActiveRequest request) {
         guard.check(key);
-        service.userActive(id, accountId, false);
+        service.userActive(id, accountId, siteId(request), false);
         return ResponseEntity.noContent().build();
     }
 
     @PostMapping("/tenants/{id}/users/{accountId}/activate")
     public ResponseEntity<Void> activateUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
-                                             @PathVariable("id") String id, @PathVariable("accountId") String accountId) {
+                                             @PathVariable("id") String id, @PathVariable("accountId") String accountId,
+                                               @RequestBody(required = false) ProvisionUserActiveRequest request) {
         guard.check(key);
-        service.userActive(id, accountId, true);
+        service.userActive(id, accountId, siteId(request), true);
         return ResponseEntity.noContent().build();
+    }
+
+    private static String siteId(ProvisionUserActiveRequest request) {
+        return request == null ? null : request.getSiteId();
     }
 
     /** kesalahan provisioning dijawab dengan kodenya sendiri; pesan aman ditampilkan di oniv-account */
