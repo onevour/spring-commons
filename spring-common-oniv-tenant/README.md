@@ -297,8 +297,8 @@ karakter berarti API mati dan semua panggilan dijawab 403. `{id}` di path boleh 
 | POST | `/tenants/{id}/sites/{siteId}/suspend` | 204 |
 | POST | `/tenants/{id}/sites/{siteId}/resume` | 204 |
 | POST | `/tenants/{id}/users` | 200 `{user_id}` |
-| POST | `/tenants/{id}/users/{accountId}/deactivate` | 204; body opsional `{site_id}` (2.10.0): hanya akses di site itu, tanpa `site_id` seluruh tenant |
-| POST | `/tenants/{id}/users/{accountId}/activate` | 204; body opsional `{site_id}` (2.10.0): hanya akses di site itu, tanpa `site_id` seluruh tenant |
+| POST | `/tenants/{id}/users/{accountId}/deactivate` | 204; body opsional `{site_id}` (2.10.0): hanya akses di site itu, tanpa `site_id` seluruh tenant. 2.10.1: tanpa body diterima dengan Content-Type apa pun (2.10.0 menolak Content-Type form 415), body rusak 400 |
+| POST | `/tenants/{id}/users/{accountId}/activate` | 204; body opsional `{site_id}` (2.10.0): hanya akses di site itu, tanpa `site_id` seluruh tenant. 2.10.1: tanpa body diterima dengan Content-Type apa pun (2.10.0 menolak Content-Type form 415), body rusak 400 |
 | POST | `/tenants/{id}/users/{previousAccountId}/move` | (2.6.0) 200 `{user_id}`; body `{tenant_id, site_id, site_code, previous_account_id, previous_login, account_id, login, external_id, name, account_type}`; 400 tanpa `account_id` / akun sama / `previous_account_id` beda path; 501 bila aplikasi belum mendukung |
 | PUT | `/tenants/{id}/users/{accountId}` | (2.6.0) 204; body `{tenant_id, account_id, login, external_id, name}`; 400 bila `account_id` beda path; 501 bila aplikasi belum mendukung |
 

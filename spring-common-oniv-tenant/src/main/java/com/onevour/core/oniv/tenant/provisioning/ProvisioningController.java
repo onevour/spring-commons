@@ -1,5 +1,7 @@
 package com.onevour.core.oniv.tenant.provisioning;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.onevour.core.oniv.tenant.RoutedTenant;
 import com.onevour.core.oniv.tenant.TenantDatabaseException;
 import com.onevour.core.oniv.tenant.MoveTlsException;
@@ -38,6 +40,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -59,6 +62,8 @@ import java.util.Map;
 @RestController
 @RequestMapping(path = "${" + ProvisioningPath.PROPERTY + ":" + ProvisioningPath.URL + "}")
 public class ProvisioningController {
+
+    private static final ObjectMapper JSON = new ObjectMapper().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
 
     private final ProvisioningKeyGuard guard;
     private final TenantProvisioningService service;
@@ -436,23 +441,33 @@ public class ProvisioningController {
     @PostMapping("/tenants/{id}/users/{accountId}/deactivate")
     public ResponseEntity<Void> deactivateUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
                                                @PathVariable("id") String id, @PathVariable("accountId") String accountId,
-                                               @RequestBody(required = false) ProvisionUserActiveRequest request) {
+                                               @RequestBody(required = false) byte[] body) {
         guard.check(key);
-        service.userActive(id, accountId, siteId(request), false);
+        service.userActive(id, accountId, siteId(body), false);
         return ResponseEntity.noContent().build();
     }
 
     @PostMapping("/tenants/{id}/users/{accountId}/activate")
     public ResponseEntity<Void> activateUser(@RequestHeader(value = ProvisioningKeyGuard.HEADER, required = false) String key,
                                              @PathVariable("id") String id, @PathVariable("accountId") String accountId,
-                                               @RequestBody(required = false) ProvisionUserActiveRequest request) {
+                                               @RequestBody(required = false) byte[] body) {
         guard.check(key);
-        service.userActive(id, accountId, siteId(request), true);
+        service.userActive(id, accountId, siteId(body), true);
         return ResponseEntity.noContent().build();
     }
 
-    private static String siteId(ProvisionUserActiveRequest request) {
-        return request == null ? null : request.getSiteId();
+    /**
+     * Dibaca sebagai byte, bukan objek: oniv lama mengirim POST tanpa body dengan Content-Type form, dan body bertipe
+     * objek membuat Spring menolaknya 415. Body yang ada tapi rusak ditolak, supaya tidak berlaku di seluruh tenant.
+     */
+    private static String siteId(byte[] body) {
+        if (body == null || new String(body, StandardCharsets.UTF_8).trim().isEmpty()) return null;
+        try {
+            ProvisionUserActiveRequest request = JSON.readValue(body, ProvisionUserActiveRequest.class);
+            return request == null ? null : request.getSiteId();
+        } catch (IOException e) {
+            throw new TenantDatabaseException(400, "body bukan JSON yang valid", e);
+        }
     }
 
     /** kesalahan provisioning dijawab dengan kodenya sendiri; pesan aman ditampilkan di oniv-account */

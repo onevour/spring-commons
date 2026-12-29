@@ -117,6 +117,43 @@ class ProvisioningControllerTest {
     }
 
     @Test
+    void shouldCoverTheWholeTenantWhenOldOnivPostsNoBodyWithAnyContentType() throws Exception {
+        // oniv lama: RestTemplate tanpa body, HttpURLConnection mengisi Content-Type form
+        MediaType[] types = {MediaType.APPLICATION_FORM_URLENCODED, null, MediaType.APPLICATION_JSON, MediaType.TEXT_PLAIN};
+        for (String action : new String[]{"deactivate", "activate"}) {
+            for (MediaType type : types) {
+                org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder request =
+                        post("/api/internal/provisioning/tenants/4/users/acc-1/" + action).header(ProvisioningKeyGuard.HEADER, KEY);
+                if (type != null) request.contentType(type);
+                mvc.perform(request).andExpect(status().isNoContent());
+            }
+        }
+
+        verify(service, org.mockito.Mockito.times(4)).userActive("4", "acc-1", null, false);
+        verify(service, org.mockito.Mockito.times(4)).userActive("4", "acc-1", null, true);
+    }
+
+    @Test
+    void shouldRefuseBrokenBodyInsteadOfCoveringTheWholeTenant() throws Exception {
+        for (String action : new String[]{"deactivate", "activate"}) {
+            mvc.perform(post("/api/internal/provisioning/tenants/4/users/acc-1/" + action).header(ProvisioningKeyGuard.HEADER, KEY)
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"site_id\":"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value(400));
+        }
+
+        org.mockito.Mockito.verifyNoInteractions(service);
+    }
+
+    @Test
+    void shouldIgnoreFieldsItDoesNotKnow() throws Exception {
+        mvc.perform(post("/api/internal/provisioning/tenants/4/users/acc-1/deactivate").header(ProvisioningKeyGuard.HEADER, KEY)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"site_id\":\"BDG\",\"baru\":1}")).andExpect(status().isNoContent());
+
+        verify(service).userActive("4", "acc-1", "BDG", false);
+    }
+
+    @Test
     void shouldAnswer404NotImplementedWhenAppDoesNotSupportFeature() throws Exception {
         // Arrange
         doThrow(new NotSupportedException("users")).when(service).userActive("4-A", "acc-1", null, false);
